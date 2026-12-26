@@ -1,0 +1,469 @@
+namespace aurora_power
+
+priv fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
+    (a - b).abs() <= eps
+}
+
+/// Populates a realistic Apple Silicon (M4 Max J616C style) sysfs tree in MemFs.
+priv fn seed_mock_sysfs(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // hwmon0: macsmc_hwmon
+    let hw0 = std.path.join(root, "class/hwmon/hwmon0")
+    std.sys.Fs.make_dir_all(hw0)?
+    std.sys.write_text(std.path.join(hw0, "name"), "macsmc_hwmon\n")?
+    std.sys.write_text(std.path.join(hw0, "power1_label"), "Total System Power\n")?
+    std.sys.write_text(std.path.join(hw0, "power1_input"), "2640000\n")?
+    std.sys.write_text(std.path.join(hw0, "power2_label"), "PHPC\n")?
+    std.sys.write_text(std.path.join(hw0, "power2_input"), "850000\n")?
+    std.sys.write_text(std.path.join(hw0, "power3_label"), "PSVR\n")?
+    std.sys.write_text(std.path.join(hw0, "power3_input"), "120000\n")?
+    std.sys.write_text(std.path.join(hw0, "power4_label"), "PMVC (3.8V)\n")?
+    std.sys.write_text(std.path.join(hw0, "power4_input"), "620000\n")?
+    std.sys.write_text(std.path.join(hw0, "power5_label"), "PDBR\n")?
+    std.sys.write_text(std.path.join(hw0, "power5_input"), "410000\n")?
+    std.sys.write_text(std.path.join(hw0, "power6_label"), "DRAM\n")?
+    std.sys.write_text(std.path.join(hw0, "power6_input"), "310000\n")?
+    std.sys.write_text(std.path.join(hw0, "power7_label"), "Heatpipe\n")?
+    std.sys.write_text(std.path.join(hw0, "power7_input"), "50000\n")?
+    // Temperatures: 2 CPU die sensors + 1 powered-off GPU sensor at 1.7 C (must be excluded from die mean)
+    std.sys.write_text(std.path.join(hw0, "temp1_label"), "CPU P-core Die\n")?
+    std.sys.write_text(std.path.join(hw0, "temp1_input"), "42000\n")?
+    std.sys.write_text(std.path.join(hw0, "temp2_label"), "CPU E-core Die\n")?
+    std.sys.write_text(std.path.join(hw0, "temp2_input"), "38000\n")?
+    std.sys.write_text(std.path.join(hw0, "temp3_label"), "GPU Tg3q\n")?
+    std.sys.write_text(std.path.join(hw0, "temp3_input"), "1700\n")?
+
+    // Optional debugfs keys (P5SR, PPMC, PPSC not in hwmon0)
+    let dbg_dir = std.path.join(root, "kernel/debug/macsmc-hwmon")
+    std.sys.Fs.make_dir_all(dbg_dir)?
+    std.sys.write_text(
+        std.path.join(dbg_dir, "keys"),
+        "0 PSTR flt  4  r  2640\n1 P5SR flt  4  r  190\n2 PPMC flt  4  r  210\n3 PPSC flt  4  r  150\n",
+    )?
+
+    // Non-SMC hwmon should be ignored
+    let hw1 = std.path.join(root, "class/hwmon/hwmon1")
+    std.sys.Fs.make_dir_all(hw1)?
+    std.sys.write_text(std.path.join(hw1, "name"), "nvme\n")?
+    std.sys.write_text(std.path.join(hw1, "temp1_input"), "35000\n")?
+
+    // macsmc-battery (negative power_now on discharge)
+    let bat = std.path.join(root, "class/power_supply/macsmc-battery")
+    std.sys.Fs.make_dir_all(bat)?
+    std.sys.write_text(std.path.join(bat, "status"), "Discharging\n")?
+    std.sys.write_text(std.path.join(bat, "capacity"), "82\n")?
+    std.sys.write_text(std.path.join(bat, "power_now"), "-2600000\n")?
+    std.sys.write_text(std.path.join(bat, "energy_now"), "78000000\n")?
+    std.sys.write_text(std.path.join(bat, "voltage_now"), "12450000\n")?
+
+    // Backlight
+    let bl = std.path.join(root, "class/backlight/apple-panel-bl")
+    std.sys.Fs.make_dir_all(bl)?
+    std.sys.write_text(std.path.join(bl, "brightness"), "250\n")?
+    std.sys.write_text(std.path.join(bl, "max_brightness"), "1000\n")?
+
+    // Platform profile (Aurora class path)
+    let pp = std.path.join(root, "class/platform-profile/platform-profile-0")
+    std.sys.Fs.make_dir_all(pp)?
+    std.sys.write_text(std.path.join(pp, "profile"), "balanced\n")?
+
+    // Sleep & suspend stats
+    let ss = std.path.join(root, "power/suspend_stats")
+    std.sys.Fs.make_dir_all(ss)?
+    std.sys.write_text(std.path.join(root, "power/mem_sleep"), "s2idle [deep]\n")?
+    std.sys.write_text(std.path.join(ss, "success"), "14\n")?
+    std.sys.write_text(std.path.join(ss, "fail"), "0\n")?
+
+    // CPU policies (intentionally out-of-order numbers: 0, 1, 9)
+    let p9 = std.path.join(root, "devices/system/cpu/cpufreq/policy9")
+    std.sys.Fs.make_dir_all(p9)?
+    std.sys.write_text(std.path.join(p9, "scaling_cur_freq"), "1260000\n")?
+    std.sys.write_text(std.path.join(p9, "scaling_min_freq"), "1260000\n")?
+    std.sys.write_text(std.path.join(p9, "scaling_max_freq"), "4512000\n")?
+    std.sys.write_text(std.path.join(p9, "scaling_governor"), "schedutil\n")?
+
+    let p0 = std.path.join(root, "devices/system/cpu/cpufreq/policy0")
+    std.sys.Fs.make_dir_all(p0)?
+    std.sys.write_text(std.path.join(p0, "scaling_cur_freq"), "1020000\n")?
+    std.sys.write_text(std.path.join(p0, "scaling_min_freq"), "1020000\n")?
+    std.sys.write_text(std.path.join(p0, "scaling_max_freq"), "2592000\n")?
+    std.sys.write_text(std.path.join(p0, "scaling_governor"), "schedutil\n")?
+
+    let p1 = std.path.join(root, "devices/system/cpu/cpufreq/policy1")
+    std.sys.Fs.make_dir_all(p1)?
+    std.sys.write_text(std.path.join(p1, "scaling_cur_freq"), "1260000\n")?
+    std.sys.write_text(std.path.join(p1, "scaling_min_freq"), "1260000\n")?
+    std.sys.write_text(std.path.join(p1, "scaling_max_freq"), "4512000\n")?
+    std.sys.write_text(std.path.join(p1, "scaling_governor"), "schedutil\n")?
+
+    // Mock /proc/interrupts under custom sysfs root
+    let proc_dir = std.path.join(root, "proc")
+    std.sys.Fs.make_dir_all(proc_dir)?
+    std.sys.write_text(
+        std.path.join(proc_dir, "interrupts"),
+        "           CPU0       CPU1       CPU2\n 42:        100        200        300  AIC  123 Level  28a600000.mailbox-recv\n 43:         50         50         50  AIC  124 Level  nvme0q1\n",
+    )?
+}
+
+test "snapshot discovers macsmc rails, battery hours, die temp, backlight, sleep, cpufreq" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        seed_mock_sysfs("/mock-sys")?
+        let snap = collect_snapshot("/mock-sys", true)
+
+        assert snap.platform_profile == .Some("balanced")
+        assert snap.suspend.mem_sleep == .Some("s2idle [deep]")
+        assert snap.suspend.success == .Some(14)
+        assert snap.suspend.fail == .Some(0)
+
+        // Die temp averages 42.0 and 38.0 (ignoring 1.7 C powered-off GPU sensor)
+        let .Some(dt) = snap.die_temp_c else { assert false; return }
+        assert approx_eq(dt, 40.0, 0.001)
+
+        // Battery: 78 Wh / 2.6 W = 30.0 h
+        let .Some(bat) = snap.battery else { assert false; return }
+        assert bat.status == "Discharging"
+        assert bat.capacity_pct == .Some(82)
+        let .Some(pw) = bat.power_w else { assert false; return }
+        assert approx_eq(pw, 2.6, 0.001)
+        let .Some(eh) = bat.est_hours else { assert false; return }
+        assert approx_eq(eh, 30.0, 0.01)
+
+        // Rails include hwmon + debugfs enrichment, sorted with PSTR first
+        assert snap.rails.len() == 10
+        assert snap.rails[0].name == "PSTR"
+        assert approx_eq(snap.rails[0].watts, 2.64, 0.001)
+        assert snap.rails[1].name == "PHPC"
+        assert snap.rails[2].name == "PSVR"
+        assert snap.rails[3].name == "PMVC"
+
+        // Backlight
+        assert snap.backlights.len() == 1
+        assert approx_eq(snap.backlights[0].pct, 25.0, 0.01)
+
+        // CPU policies sorted numerically: policy0, policy1, policy9
+        assert snap.cpu_policies.len() == 3
+        assert snap.cpu_policies[0].name == "policy0"
+        assert snap.cpu_policies[1].name == "policy1"
+        assert snap.cpu_policies[2].name == "policy9"
+
+        // GPU IRQ/s present (0 delta under static file)
+        assert snap.gpu_irq_per_sec is .Some(_)
+    }
+}
+
+test "snapshot CLI JSON round-trips and table renders cleanly" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        seed_mock_sysfs("/mock-sys")?
+
+        let rc_json = run_cli(["snapshot", "--json", "--sysfs", "/mock-sys"])
+        assert rc_json == 0
+        let json_out = std.sys.Stdio.Capture.stdout_text()?
+        let decoded = std.json.decode<Snapshot>(json_out)?
+        assert decoded.rails.len() == 10
+        assert decoded.platform_profile == .Some("balanced")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_tbl = run_cli(["snapshot", "--sysfs=/mock-sys"])
+        assert rc_tbl == 0
+        let tbl = std.sys.Stdio.Capture.stdout_text()?
+        assert tbl.contains("PSTR")
+        assert tbl.contains("30.00 h")
+        assert tbl.contains("policy9")
+        assert tbl.contains("s2idle [deep]")
+    }
+}
+
+test "snapshot handles minimal sysfs and ACPI platform_profile fallback" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/min-sys/firmware/acpi")?
+        std.sys.write_text("/min-sys/firmware/acpi/platform_profile", "low-power\n")?
+        let snap = collect_snapshot("/min-sys", false)
+        assert snap.platform_profile == .Some("low-power")
+        assert snap.battery.is_none()
+        assert snap.rails.len() == 0
+        assert snap.die_temp_c.is_none()
+    }
+}
+
+test "parse_gpu_irq_total sums multi-CPU mailbox-recv counters" {
+    let txt = """
+               CPU0       CPU1       CPU2       CPU3
+     30:         10         20         30         40  AIC   99 Level  28a600000.mailbox-recv
+     31:        999        999        999        999  AIC  100 Level  timer
+     32:          5          6          7          8  AIC  101 Level  agx-irq
+    """
+    let tot = parse_gpu_irq_total(txt)
+    assert tot == .Some(126)
+}
+
+test "bench CLI writes valid JSON report and summarizes rails" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        seed_mock_sysfs("/mock-sys")?
+        std.sys.Fs.make_dir_all("/out")?
+
+        let rc = run_cli([
+            "bench",
+            "--seconds", "1",
+            "--interval-ms", "250",
+            "--label", "j616c-idle",
+            "--out", "/out/bench.json",
+            "--sysfs", "/mock-sys",
+        ])
+        assert rc == 0
+        let stdout = std.sys.Stdio.Capture.stdout_text()?
+        assert stdout.contains("j616c-idle")
+        assert stdout.contains("TOTAL")
+
+        let raw = std.sys.Fs.read_text("/out/bench.json")?
+        let rep = std.json.decode<BenchReport>(raw)?
+        assert rep.label == "j616c-idle"
+        assert rep.sample_count == 5
+        assert rep.total_power_source == "battery"
+        assert approx_eq(rep.total_power_w.median, 2.6, 0.001)
+        assert rep.battery_pct_delta == .Some(0)
+        let .Some(tm) = rep.die_temp_mean_c else { assert false; return }
+        assert approx_eq(tm, 40.0, 0.001)
+    }
+}
+
+test "filter_pstr_glitches drops isolated zero-watt samples" {
+    let clean = filter_pstr_glitches([0.0, 2.5, 2.7, 0.0, 2.6])
+    assert clean.len() == 3
+    let .Some(st) = summarize(clean) else { assert false; return }
+    assert approx_eq(st.median, 2.6, 0.001)
+}
+
+priv fn make_fixture_bench(label: str, total_w: f64, phpc_w: f64, die_c: f64) -> BenchReport {
+    let t_stats = StatsSummary {
+        count: 20,
+        min: total_w - 0.05,
+        p25: total_w - 0.02,
+        median: total_w,
+        mean: total_w,
+        p95: total_w + 0.04,
+        max: total_w + 0.08,
+    }
+    let phpc_stats = StatsSummary {
+        count: 20,
+        min: phpc_w - 0.01,
+        p25: phpc_w,
+        median: phpc_w,
+        mean: phpc_w,
+        p95: phpc_w + 0.01,
+        max: phpc_w + 0.02,
+    }
+    BenchReport {
+        label: label.clone(),
+        duration_s: 5.0,
+        interval_ms: 250,
+        sample_count: 20,
+        total_power_source: "battery",
+        total_power_w: t_stats,
+        rails: [
+            RailBench { name: "PHPC", label: "PHPC", watts: phpc_stats },
+        ],
+        die_temp_start_c: .Some(die_c),
+        die_temp_end_c: .Some(die_c),
+        die_temp_mean_c: .Some(die_c),
+        battery_pct_start: .Some(80),
+        battery_pct_end: .Some(80),
+        battery_pct_delta: .Some(0),
+    }
+}
+
+test "compare CLI passes on improvement and fails on regression or warns on die-temp mismatch" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/cmp")?
+        let base = make_fixture_bench("base", 2.600, 0.850, 40.0)
+        let better = make_fixture_bench("better", 2.420, 0.720, 40.8)
+        let worse_hot = make_fixture_bench("worse-hot", 2.750, 0.960, 45.2)
+
+        std.sys.write_text("/cmp/base.json", std.json.encode_pretty(base))?
+        std.sys.write_text("/cmp/better.json", std.json.encode_pretty(better))?
+        std.sys.write_text("/cmp/worse.json", std.json.encode_pretty(worse_hot))?
+
+        // Improvement: exit 0, no temp warning
+        let rc_ok = run_cli(["compare", "/cmp/base.json", "/cmp/better.json", "--max-temp-delta", "3.0", "--regression-mw", "50"])
+        assert rc_ok == 0
+        let out_ok = std.sys.Stdio.Capture.stdout_text()?
+        assert out_ok.contains("RESULT: PASS")
+        assert !out_ok.contains("WARNING:")
+
+        // Regression + die-temp delta 5.2 C > 3.0 C: exit 1 + explicit warning
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_fail = run_cli(["compare", "/cmp/base.json", "/cmp/worse.json", "--max-temp-delta=3.0", "--regression-mw=50"])
+        assert rc_fail == 1
+        let out_fail = std.sys.Stdio.Capture.stdout_text()?
+        assert out_fail.contains("WARNING: |delta_die_temp|")
+        assert out_fail.contains("RESULT: FAIL")
+    }
+}
+
+test "genpd-diff detects cold-boot leaks, PMGR CLKGATE->PWRGATE, and idle-on domains" {
+    let cold_txt = """
+    domain                          status          children        performance
+        /device                         runtime status                  managed by
+    ------------------------------------------------------------------------------
+    dispext0_cpu                    on                              0
+                                                    dispext0_fe
+        /devices/platform/soc/38a000000.dcpext0  suspended           0  SW
+    dispext0_fe                     off-0                           0
+    atc3_common                     on                              0
+    disp0_sys                       on                              0
+                                                    disp0_fe
+    disp0_fe                        on                              0
+        /devices/platform/soc/382000000.disp0    active              0  SW
+    isp_sys                         off-0                           0
+    # apple_pmgr_boot_census
+    pmgr_dpa1                       CLKGATE                         0
+    domain=pmgr_qspi state=ACTIVE
+    """
+
+    let s2r_txt = """
+    domain                          status          children        performance
+        /device                         runtime status                  managed by
+    ------------------------------------------------------------------------------
+    dispext0_cpu                    off-0                           0
+                                                    dispext0_fe
+        /devices/platform/soc/38a000000.dcpext0  suspended           0  SW
+    dispext0_fe                     off-0                           0
+    atc3_common                     off-0                           0
+    disp0_sys                       on                              0
+                                                    disp0_fe
+    disp0_fe                        on                              0
+        /devices/platform/soc/382000000.disp0    active              0  SW
+    isp_sys                         on                              0
+    # apple_pmgr_boot_census
+    pmgr_dpa1                       PWRGATE                         0
+    domain=pmgr_qspi state=PWRGATE
+    """
+
+    let rep = diff_genpd(cold_txt, s2r_txt)
+    assert rep.cold_count == 8
+    assert rep.s2r_count == 8
+    assert rep.changes.len() == 5
+
+    // Cold leaks sorted first: atc3_common, dispext0_cpu, pmgr_dpa1, pmgr_qspi
+    let leak_count: u64 = 0
+    for i in 0..rep.changes.len() {
+        if rep.changes[i].is_cold_leak { leak_count += 1 }
+    }
+    assert leak_count == 4
+
+    // Cold-boot idle-on domains: atc3_common (no children/devs), dispext0_cpu (child off-0, dev suspended),
+    // pmgr_qspi (ACTIVE, no children/devs). disp0_sys has active child disp0_fe, disp0_fe has active device!
+    assert rep.cold_idle_on.len() == 3
+    assert rep.cold_idle_on[0].name == "atc3_common"
+    assert rep.cold_idle_on[1].name == "dispext0_cpu"
+    assert rep.cold_idle_on[2].name == "pmgr_qspi"
+
+    // Post-S2R idle-on: only isp_sys (on with 0 children/devices)
+    assert rep.s2r_idle_on.len() == 1
+    assert rep.s2r_idle_on[0].name == "isp_sys"
+
+    // Verify table formatting highlights leaks
+    let tbl = format_genpd_diff_table(rep)
+    assert tbl.contains("[LEAK]")
+    assert tbl.contains("CLKGATE")
+    assert tbl.contains("PWRGATE")
+    assert tbl.contains("dispext0_cpu")
+}
+
+test "genpd-diff CLI works with MemFs files and JSON output" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/g")?
+        std.sys.write_text("/g/cold.txt", "atc3_common on 0\npmgr_spi CLKGATE\n")?
+        std.sys.write_text("/g/s2r.txt", "atc3_common off-0 0\npmgr_spi PWRGATE\n")?
+
+        let rc = run_cli(["genpd-diff", "/g/cold.txt", "/g/s2r.txt", "--json"])
+        assert rc == 0
+        let js = std.sys.Stdio.Capture.stdout_text()?
+        let rep = std.json.decode<GenpdDiffReport>(js)?
+        assert rep.changes.len() == 2
+        assert rep.changes[0].is_cold_leak
+        assert rep.changes[1].is_cold_leak
+    }
+}
+
+test "CLI help and error exit codes behave cleanly" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        assert run_cli(["--help"]) == 0
+        assert run_cli(["snapshot", "--help"]) == 0
+        assert run_cli(["bench", "--help"]) == 0
+        assert run_cli(["compare", "--help"]) == 0
+        assert run_cli(["genpd-diff", "--help"]) == 0
+
+        assert run_cli(["bogus-cmd"]) == 2
+        assert run_cli(["bench"]) == 2
+        assert run_cli(["compare", "/only-one.json"]) == 2
+        assert run_cli(["genpd-diff", "/missing-a", "/missing-b"]) == 1
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("aurora-power: error:")
+    }
+}
+
+test "property: summarize & percentile monotonicity, bounds, and permutation invariance" (seed: u64, mut t: std.Tape) {
+    let n = t.uint_span(1, 32)
+    let xs: Vec<f64> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let milli = t.int_span(-100_000, 100_000)
+        xs.push(milli.to_f64() / 1000.0)
+    }
+
+    let .Some(st) = summarize(xs) else { assert false; return }
+    assert st.count == n
+    assert st.min <= st.p25
+    assert st.p25 <= st.median
+    assert st.median <= st.p95
+    assert st.p95 <= st.max
+    assert st.min <= st.mean
+    assert st.mean <= st.max
+
+    // Percentile monotonicity for arbitrary p1 <= p2 in [0, 1]
+    let sorted = sorted_finite(xs)
+    let p1_int = t.uint_span(0, 100)
+    let p2_int = t.uint_span(p1_int, 100)
+    let q1 = percentile_sorted(sorted, p1_int.to_f64() / 100.0)
+    let q2 = percentile_sorted(sorted, p2_int.to_f64() / 100.0)
+    assert q1 >= st.min && q1 <= st.max
+    assert q2 >= st.min && q2 <= st.max
+    assert q1 <= q2
+
+    // Permutation invariance (reversed order yields identical quantiles)
+    let rev: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        rev.push(xs[n - 1 - i])
+    }
+    let .Some(st_rev) = summarize(rev) else { assert false; return }
+    assert st_rev.min == st.min
+    assert st_rev.p25 == st.p25
+    assert st_rev.median == st.median
+    assert st_rev.p95 == st.p95
+    assert st_rev.max == st.max
+
+    // Affine shift invariance: median(xs + shift) == median(xs) + shift
+    let shift = t.int_span(-50, 50).to_f64()
+    let shifted: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        shifted.push(xs[i] + shift)
+    }
+    let .Some(st_sh) = summarize(shifted) else { assert false; return }
+    assert approx_eq(st_sh.median, st.median + shift, 0.00001)
+    assert approx_eq(st_sh.min, st.min + shift, 0.00001)
+    assert approx_eq(st_sh.max, st.max + shift, 0.00001)
+}
+
+test "property: compare_reports delta anti-symmetry and temp-warning symmetry" (seed: u64, mut t: std.Tape) {
+    let w_a = t.uint_span(100, 100_000).to_f64() / 1000.0
+    let w_b = t.uint_span(100, 100_000).to_f64() / 1000.0
+    let t_a = t.uint_span(200, 1100).to_f64() / 10.0
+    let t_b = t.uint_span(200, 1100).to_f64() / 10.0
+
+    let a = make_fixture_bench("A", w_a, w_a * 0.3, t_a)
+    let b = make_fixture_bench("B", w_b, w_b * 0.3, t_b)
+
+    let ab = compare_reports(a, b, 3.0, 50.0)
+    let ba = compare_reports(b, a, 3.0, 50.0)
+
+    assert approx_eq(ab.total.delta_median_w, -ba.total.delta_median_w, 0.000001)
+    assert ab.temp_warning == ba.temp_warning
+}

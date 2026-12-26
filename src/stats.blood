@@ -1,0 +1,233 @@
+namespace aurora_power
+
+/// Total-order comparator for f64 values (NaN ordered last).
+priv fn cmp_f64(a: f64, b: f64) -> Ordering {
+    let a_nan = a.is_nan()
+    let b_nan = b.is_nan()
+    if a_nan && b_nan { return .Equal }
+    if a_nan { return .Greater }
+    if b_nan { return .Less }
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    .Equal
+}
+
+/// Returns a sorted copy of finite samples from `samples`.
+priv fn sorted_finite(samples: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(samples.len())
+    for i in 0..samples.len() {
+        let v = samples[i]
+        if v.is_finite() {
+            out.push(v)
+        }
+    }
+    out.sort_by { a, b => cmp_f64(a, b) }
+    out
+}
+
+/// Linearly interpolated percentile (R-7) on a non-empty sorted slice.
+/// `p` is clamped to `[0.0, 1.0]`.
+priv fn percentile_sorted(sorted: [f64], p: f64) -> f64 requires sorted.len() > 0 {
+    let n = sorted.len()
+    if n == 1 { return sorted[0] }
+    let pc = p.clamp(0.0, 1.0)
+    let pos = pc * (n - 1).to_f64()
+    let lo_f = pos.floor()
+    let lo = lo_f.to_u64()
+    let hi = if lo + 1 < n { lo + 1 } else { n - 1 }
+    let frac = pos - lo_f
+    let a = sorted[lo]
+    let b = sorted[hi]
+    let interp = a + frac * (b - a)
+    // Clamp against floating-point overshoot so monotonicity and [min, max] always hold.
+    if interp < a { a } else if interp > b { b } else { interp }
+}
+
+/// Computes summary statistics (min, p25, median, mean, p95, max) over finite samples.
+priv fn summarize(samples: [f64]) -> Option<StatsSummary> {
+    let sorted = sorted_finite(samples)
+    let n = sorted.len()
+    if n == 0 { return .None }
+    let sum: f64 = 0.0
+    for i in 0..n {
+        sum = sum + sorted[i]
+    }
+    let min_v = sorted[0]
+    let max_v = sorted[n - 1]
+    let raw_mean = sum / n.to_f64()
+    let mean_v = if raw_mean < min_v {
+        min_v
+    } else if raw_mean > max_v {
+        max_v
+    } else {
+        raw_mean
+    }
+    .Some(StatsSummary {
+        count: n,
+        min: min_v,
+        p25: percentile_sorted(sorted, 0.25),
+        median: percentile_sorted(sorted, 0.50),
+        mean: mean_v,
+        p95: percentile_sorted(sorted, 0.95),
+        max: max_v,
+    })
+}
+
+/// Returns an empty zeroed StatsSummary when no samples were collected.
+priv fn empty_stats() -> StatsSummary {
+    StatsSummary {
+        count: 0,
+        min: 0.0,
+        p25: 0.0,
+        median: 0.0,
+        mean: 0.0,
+        p95: 0.0,
+        max: 0.0,
+    }
+}
+
+/// Power of ten for small decimal precisions (0..=6).
+priv fn pow10_u64(decimals: u64) -> u64 {
+    loop (i: u64 = 0, acc: u64 = 1) {
+        if i >= decimals { break acc }
+        continue(i + 1, acc * 10)
+    }
+}
+
+/// Formats a floating-point number with fixed `decimals` digits (0..=6), rounding half away from zero.
+priv fn fmt_fixed(val: f64, decimals: u64) -> str {
+    if val.is_nan() { return "NaN" }
+    if val.is_infinite() {
+        return if val < 0.0 { "-Inf" } else { "Inf" }
+    }
+    let d = if decimals > 6 { 6 } else { decimals }
+    let scale_u = pow10_u64(d)
+    let scale_f = scale_u.to_f64()
+    let neg = val < 0.0
+    let mag = val.abs()
+    let scaled = (mag * scale_f + 0.5).floor().to_u64()
+    let whole = scaled / scale_u
+    let frac = scaled % scale_u
+    let b = std.bytes.Bytes.with_capacity(24)
+    if neg && scaled > 0 {
+        b.push_byte('-')
+    }
+    b.push_u64(whole)
+    if d > 0 {
+        b.push_byte('.')
+        let div = scale_u / 10
+        loop (rem: u64 = frac, p: u64 = div) {
+            if p == 0 { break }
+            let digit = (rem / p).to_u8()
+            b.push_byte('0' + digit)
+            continue(rem % p, p / 10)
+        }
+    }
+    b.to_str() ?? "0"
+}
+
+/// Formats a signed floating-point delta with leading '+' for non-negative values.
+priv fn fmt_signed_fixed(val: f64, decimals: u64) -> str {
+    let s = fmt_fixed(val, decimals)
+    if s.starts_with("-") || s == "NaN" {
+        s
+    } else {
+        "+$s"
+    }
+}
+
+/// Pads `s` on the right with ASCII spaces to at least `width` bytes.
+priv fn pad_right(s: str, width: u64) -> str {
+    if s.len() >= width { return s.clone() }
+    let b = std.bytes.Bytes.with_capacity(width)
+    b.push_str(s)
+    let pad = width - s.len()
+    for _ in 0..pad {
+        b.push_byte(' ')
+    }
+    b.to_str() ?? s.clone()
+}
+
+/// Pads `s` on the left with ASCII spaces to at least `width` bytes.
+priv fn pad_left(s: str, width: u64) -> str {
+    if s.len() >= width { return s.clone() }
+    let b = std.bytes.Bytes.with_capacity(width)
+    let pad = width - s.len()
+    for _ in 0..pad {
+        b.push_byte(' ')
+    }
+    b.push_str(s)
+    b.to_str() ?? s.clone()
+}
+
+/// Converts ASCII uppercase letters in `s` to lowercase.
+priv fn to_ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            b.push_byte(c + 32)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() ?? s.clone()
+}
+
+/// Splits `s` on runs of ASCII whitespace (' ', '\t', '\r', '\n').
+priv fn split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ascii_ws(s.byte(i)) {
+            i += 1
+        }
+        if i >= n { break }
+        let start = i
+        while i < n && !is_ascii_ws(s.byte(i)) {
+            i += 1
+        }
+        let tok: view str = s[start..i]
+        out.push(tok.to_owned())
+    }
+    out
+}
+
+priv fn is_ascii_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+/// Counts leading ASCII spaces/tabs on a line.
+priv fn leading_spaces(line: str) -> u64 {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') {
+        i += 1
+    }
+    i
+}
+
+/// Parses an integer token that may contain surrounding whitespace.
+priv fn parse_trimmed_i64(s: str) -> Option<i64> {
+    let t: view str = s.trim_view()
+    if t.is_empty() { return .None }
+    (try std.num.parse_i64(t.to_owned())).ok()
+}
+
+/// Parses an unsigned integer token that may contain surrounding whitespace.
+priv fn parse_trimmed_u64(s: str) -> Option<u64> {
+    let t: view str = s.trim_view()
+    if t.is_empty() { return .None }
+    (try std.num.parse_u64(t.to_owned())).ok()
+}
+
+/// Returns true if `s` consists solely of one or more ASCII digits.
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}

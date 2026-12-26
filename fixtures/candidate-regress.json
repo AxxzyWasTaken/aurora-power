@@ -1,0 +1,44 @@
+{
+  "label": "candidate-hot-regress",
+  "duration_s": 10.0,
+  "interval_ms": 250,
+  "sample_count": 41,
+  "total_power_source": "battery",
+  "total_power_w": {
+    "count": 41,
+    "min": 2.68,
+    "p25": 2.74,
+    "median": 2.79,
+    "mean": 2.80,
+    "p95": 2.88,
+    "max": 2.94
+  },
+  "rails": [
+    {
+      "name": "PSTR",
+      "label": "Total System Power",
+      "watts": { "count": 41, "min": 2.70, "p25": 2.76, "median": 2.81, "mean": 2.82, "p95": 2.90, "max": 2.96 }
+    },
+    {
+      "name": "PHPC",
+      "label": "PHPC",
+      "watts": { "count": 41, "min": 0.94, "p25": 0.97, "median": 0.99, "mean": 0.99, "p95": 1.03, "max": 1.07 }
+    },
+    {
+      "name": "PSVR",
+      "label": "PSVR",
+      "watts": { "count": 41, "min": 0.12, "p25": 0.14, "median": 0.15, "mean": 0.15, "p95": 0.18, "max": 0.21 }
+    },
+    {
+      "name": "PMVC",
+      "label": "PMVC (3.8V)",
+      "watts": { "count": 41, "min": 0.62, "p25": 0.64, "median": 0.66, "mean": 0.66, "p95": 0.69, "max": 0.72 }
+    }
+  ],
+  "die_temp_start_c": 44.8,
+  "die_temp_end_c": 45.6,
+  "die_temp_mean_c": 45.2,
+  "battery_pct_start": 83,
+  "battery_pct_end": 83,
+  "battery_pct_delta": 0
+}

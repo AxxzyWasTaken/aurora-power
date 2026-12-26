@@ -1,0 +1,17 @@
+domain                          status          children        performance
+    /device                         runtime status                  managed by
+------------------------------------------------------------------------------
+dispext0_cpu                    on                              0
+                                                dispext0_fe
+    /devices/platform/soc/38a000000.dcpext0  suspended           0  SW
+dispext0_fe                     off-0                           0
+atc3_common                     on                              0
+disp0_sys                       on                              0
+                                                disp0_fe
+disp0_fe                        on                              0
+    /devices/platform/soc/382000000.disp0    active              0  SW
+dpa_p                           on                              0
+sio_cpu                         off-0                           0
+# apple_pmgr_boot_census
+pmgr_dpa1                       CLKGATE                         0
+domain=pmgr_qspi state=ACTIVE

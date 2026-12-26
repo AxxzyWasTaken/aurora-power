@@ -1,0 +1,249 @@
+namespace aurora_power
+
+/// Renders a point-in-time Snapshot as an aligned human-readable terminal table.
+priv fn format_snapshot_table(snap: Snapshot) -> str {
+    let b = std.bytes.Bytes.with_capacity(1024)
+    b.push_str("=== aurora-power snapshot (${snap.sysfs_root}) ===\n")
+
+    // System overview
+    let prof = snap.platform_profile ?? "n/a"
+    let die_s = match snap.die_temp_c {
+        .Some(c) => "${fmt_fixed(c, 1)} C"
+        .None => "n/a"
+    }
+    let sleep_s = snap.suspend.mem_sleep ?? "n/a"
+    let s_ok = match snap.suspend.success {
+        .Some(v) => "$v"
+        .None => "-"
+    }
+    let s_fail = match snap.suspend.fail {
+        .Some(v) => "$v"
+        .None => "-"
+    }
+    b.push_str("Platform profile : $prof\n")
+    b.push_str("SoC die temp     : $die_s\n")
+    b.push_str("Sleep mode       : $sleep_s (suspend ok=$s_ok fail=$s_fail)\n")
+    if snap.gpu_irq_per_sec is .Some(rate) {
+        b.push_str("GPU IRQ rate     : ${fmt_fixed(rate, 1)} IRQ/s\n")
+    }
+
+    // Battery section
+    if snap.battery is .Some(bat) {
+        b.push_str("\n[Battery]\n")
+        let cap_s = match bat.capacity_pct {
+            .Some(c) => "$c%"
+            .None => "n/a"
+        }
+        let p_s = match bat.power_w {
+            .Some(w) => "${fmt_fixed(w, 3)} W"
+            .None => "n/a"
+        }
+        let e_s = match bat.energy_wh {
+            .Some(e) => "${fmt_fixed(e, 2)} Wh"
+            .None => "n/a"
+        }
+        let v_s = match bat.voltage_v {
+            .Some(v) => "${fmt_fixed(v, 3)} V"
+            .None => "n/a"
+        }
+        let h_s = match bat.est_hours {
+            .Some(h) => "${fmt_fixed(h, 2)} h"
+            .None => "n/a"
+        }
+        b.push_str("  Status: ${bat.status} | Charge: $cap_s | Power: $p_s | Energy: $e_s | Voltage: $v_s | Est: $h_s\n")
+    }
+
+    // Backlight section
+    if snap.backlights.len() > 0 {
+        b.push_str("\n[Backlight]\n")
+        for i in 0..snap.backlights.len() {
+            let bl = snap.backlights[i].clone()
+            b.push_str("  ${pad_right(bl.name, 22)} ${bl.brightness}/${bl.max_brightness} (${fmt_fixed(bl.pct, 1)}%)\n")
+        }
+    }
+
+    // SMC Power rails table
+    if snap.rails.len() > 0 {
+        b.push_str("\n[SMC Power Rails]\n")
+        b.push_str("  ${pad_right("RAIL", 12)} ${pad_left("WATTS", 9)}  LABEL\n")
+        b.push_str("  ------------ ---------  ------------------------------\n")
+        for i in 0..snap.rails.len() {
+            let r = snap.rails[i].clone()
+            let w_col = pad_left("${fmt_fixed(r.watts, 3)} W", 9)
+            b.push_str("  ${pad_right(r.name, 12)} $w_col  ${r.label}\n")
+        }
+    }
+
+    // Temperatures table
+    if snap.temps.len() > 0 {
+        b.push_str("\n[SMC Temperatures]\n")
+        b.push_str("  ${pad_right("SENSOR", 10)} ${pad_left("TEMP", 8)}  LABEL\n")
+        b.push_str("  ---------- --------  ------------------------------\n")
+        for i in 0..snap.temps.len() {
+            let t = snap.temps[i].clone()
+            let t_col = pad_left("${fmt_fixed(t.celsius, 1)} C", 8)
+            b.push_str("  ${pad_right(t.name, 10)} $t_col  ${t.label}\n")
+        }
+    }
+
+    // CPU Policies table
+    if snap.cpu_policies.len() > 0 {
+        b.push_str("\n[CPU Policies]\n")
+        b.push_str("  ${pad_right("POLICY", 10)} ${pad_left("CUR MHz", 9)} ${pad_left("MIN MHz", 9)} ${pad_left("MAX MHz", 9)}  GOVERNOR\n")
+        b.push_str("  ---------- --------- --------- ---------  ------------\n")
+        for i in 0..snap.cpu_policies.len() {
+            let p = snap.cpu_policies[i].clone()
+            let cur_s = match p.cur_khz {
+                .Some(k) => fmt_fixed(k.to_f64() / 1000.0, 0)
+                .None => "-"
+            }
+            let min_s = match p.min_khz {
+                .Some(k) => fmt_fixed(k.to_f64() / 1000.0, 0)
+                .None => "-"
+            }
+            let max_s = match p.max_khz {
+                .Some(k) => fmt_fixed(k.to_f64() / 1000.0, 0)
+                .None => "-"
+            }
+            let gov = p.governor ?? "-"
+            b.push_str("  ${pad_right(p.name, 10)} ${pad_left(cur_s, 9)} ${pad_left(min_s, 9)} ${pad_left(max_s, 9)}  $gov\n")
+        }
+    }
+
+    b.to_str() ?? ""
+}
+
+/// Renders a BenchReport as an aligned human-readable summary table.
+priv fn format_bench_table(rep: BenchReport) -> str {
+    let b = std.bytes.Bytes.with_capacity(1024)
+    b.push_str("=== aurora-power bench: ${rep.label} ===\n")
+    b.push_str("Duration: ${fmt_fixed(rep.duration_s, 2)} s | Interval: ${rep.interval_ms} ms | Samples: ${rep.sample_count} | Source: ${rep.total_power_source}\n")
+
+    if rep.die_temp_mean_c is .Some(tm) {
+        let ts = match rep.die_temp_start_c {
+            .Some(v) => fmt_fixed(v, 1)
+            .None => "-"
+        }
+        let te = match rep.die_temp_end_c {
+            .Some(v) => fmt_fixed(v, 1)
+            .None => "-"
+        }
+        b.push_str("Die temp: start=$ts C  end=$te C  mean=${fmt_fixed(tm, 1)} C\n")
+    }
+    if rep.battery_pct_start is .Some(bs) && rep.battery_pct_end is .Some(be) {
+        let delta = rep.battery_pct_delta ?? 0
+        let d_str = if delta >= 0 { "+$delta%" } else { "$delta%" }
+        b.push_str("Battery : $bs% -> $be% ($d_str)\n")
+    }
+
+    b.push_str("\n  ${pad_right("RAIL", 14)} ${pad_left("MIN W", 8)} ${pad_left("P25 W", 8)} ${pad_left("MED W", 8)} ${pad_left("MEAN W", 8)} ${pad_left("P95 W", 8)} ${pad_left("MAX W", 8)}\n")
+    b.push_str("  -------------- -------- -------- -------- -------- -------- --------\n")
+    let t = rep.total_power_w
+    b.push_str("  ${pad_right("TOTAL", 14)} ${pad_left(fmt_fixed(t.min, 3), 8)} ${pad_left(fmt_fixed(t.p25, 3), 8)} ${pad_left(fmt_fixed(t.median, 3), 8)} ${pad_left(fmt_fixed(t.mean, 3), 8)} ${pad_left(fmt_fixed(t.p95, 3), 8)} ${pad_left(fmt_fixed(t.max, 3), 8)}\n")
+
+    for i in 0..rep.rails.len() {
+        let r = rep.rails[i].clone()
+        let w = r.watts
+        b.push_str("  ${pad_right(r.name, 14)} ${pad_left(fmt_fixed(w.min, 3), 8)} ${pad_left(fmt_fixed(w.p25, 3), 8)} ${pad_left(fmt_fixed(w.median, 3), 8)} ${pad_left(fmt_fixed(w.mean, 3), 8)} ${pad_left(fmt_fixed(w.p95, 3), 8)} ${pad_left(fmt_fixed(w.max, 3), 8)}\n")
+    }
+
+    b.to_str() ?? ""
+}
+
+/// Formats one RailCompare row for the compare table.
+priv fn push_compare_row(mut b: std.bytes.Bytes, r: RailCompare) {
+    let pct_s = match r.delta_median_pct {
+        .Some(p) => "${fmt_signed_fixed(p, 1)}%"
+        .None => "n/a"
+    }
+    b.push_str("  ${pad_right(r.name, 12)} ${pad_left(fmt_fixed(r.base_median_w, 3), 9)} ${pad_left(fmt_fixed(r.cand_median_w, 3), 9)} ${pad_left(fmt_signed_fixed(r.delta_median_w, 3), 9)} ${pad_left(pct_s, 8)}  ${pad_left(fmt_fixed(r.base_min_w, 3), 8)} ${pad_left(fmt_fixed(r.cand_min_w, 3), 8)} ${pad_left(fmt_signed_fixed(r.delta_min_w, 3), 8)}\n")
+}
+
+/// Renders a CompareReport as an aligned table with thermal guard and pass/fail verdict.
+priv fn format_compare_table(cmp: CompareReport) -> str {
+    let b = std.bytes.Bytes.with_capacity(1024)
+    b.push_str("=== aurora-power compare: ${cmp.base_label} -> ${cmp.cand_label} ===\n")
+
+    if cmp.base_temp_c is .Some(bt) && cmp.cand_temp_c is .Some(ct) {
+        let dt = cmp.temp_delta_c ?? (ct - bt)
+        b.push_str("Die temp: base=${fmt_fixed(bt, 1)} C | cand=${fmt_fixed(ct, 1)} C | delta=${fmt_signed_fixed(dt, 1)} C (limit +- ${fmt_fixed(cmp.max_temp_delta_c, 1)} C)\n")
+    } else {
+        b.push_str("Die temp: n/a\n")
+    }
+
+    if cmp.temp_warning {
+        let dt = cmp.temp_delta_c ?? 0.0
+        b.push_str("WARNING: |delta_die_temp| = ${fmt_fixed(dt.abs(), 1)} C exceeds --max-temp-delta ${fmt_fixed(cmp.max_temp_delta_c, 1)} C! Leakage comparison may be thermally skewed.\n")
+    }
+
+    b.push_str("\n  ${pad_right("RAIL", 12)} ${pad_left("BASE MED", 9)} ${pad_left("CAND MED", 9)} ${pad_left("DELTA W", 9)} ${pad_left("DELTA %", 8)}  ${pad_left("BASE MIN", 8)} ${pad_left("CAND MIN", 8)} ${pad_left("D-MIN W", 8)}\n")
+    b.push_str("  ------------ --------- --------- --------- --------  -------- -------- --------\n")
+    push_compare_row(mut b, cmp.total)
+    for i in 0..cmp.rails.len() {
+        push_compare_row(mut b, cmp.rails[i])
+    }
+
+    let delta_mw = cmp.total.delta_median_w * 1000.0
+    if cmp.regressed {
+        b.push_str("\nRESULT: FAIL - median power regressed by ${fmt_signed_fixed(delta_mw, 1)} mW (threshold +${fmt_fixed(cmp.regression_mw, 1)} mW)\n")
+    } else {
+        b.push_str("\nRESULT: PASS - median power delta ${fmt_signed_fixed(delta_mw, 1)} mW (threshold +${fmt_fixed(cmp.regression_mw, 1)} mW)\n")
+    }
+
+    b.to_str() ?? ""
+}
+
+/// Renders a GenpdDiffReport highlighting cold-boot leaks and idle-on domains.
+priv fn format_genpd_diff_table(rep: GenpdDiffReport) -> str {
+    let b = std.bytes.Bytes.with_capacity(1024)
+    b.push_str("=== aurora-power genpd-diff ===\n")
+    b.push_str("Domains parsed: cold=${rep.cold_count}, post-S2R=${rep.s2r_count}, changed=${rep.changes.len()}\n")
+
+    if rep.changes.len() == 0 {
+        b.push_str("\n[State Changes]\n  None (all shared domains kept the same state).\n")
+    } else {
+        b.push_str("\n[State Changes]\n")
+        b.push_str("  ${pad_right("DOMAIN", 28)} ${pad_right("COLD", 10)} -> ${pad_right("POST-S2R", 10)}  ASSESSMENT\n")
+        b.push_str("  ---------------------------- ----------    ----------  ----------------------------------------\n")
+        for i in 0..rep.changes.len() {
+            let c = rep.changes[i].clone()
+            let tag = if c.is_cold_leak { "[LEAK] " } else { "" }
+            b.push_str("  ${pad_right(c.name, 28)} ${pad_right(c.cold_state, 10)} -> ${pad_right(c.s2r_state, 10)}  $tag${c.note}\n")
+        }
+    }
+
+    b.push_str("\n[Cold-Boot Domains ON with 0 Active Children]\n")
+    if rep.cold_idle_on.len() == 0 {
+        b.push_str("  None\n")
+    } else {
+        for i in 0..rep.cold_idle_on.len() {
+            let d = rep.cold_idle_on[i].clone()
+            b.push_str("  - ${pad_right(d.name, 28)} state=${pad_right(d.state, 8)} devices=${d.device_count}\n")
+        }
+    }
+
+    b.push_str("\n[Post-S2R Domains ON with 0 Active Children]\n")
+    if rep.s2r_idle_on.len() == 0 {
+        b.push_str("  None\n")
+    } else {
+        for i in 0..rep.s2r_idle_on.len() {
+            let d = rep.s2r_idle_on[i].clone()
+            b.push_str("  - ${pad_right(d.name, 28)} state=${pad_right(d.state, 8)} devices=${d.device_count}\n")
+        }
+    }
+
+    if rep.cold_only.len() > 0 {
+        b.push_str("\n[Cold-Only Domains]\n")
+        for i in 0..rep.cold_only.len() {
+            b.push_str("  - ${rep.cold_only[i]}\n")
+        }
+    }
+    if rep.s2r_only.len() > 0 {
+        b.push_str("\n[Post-S2R-Only Domains]\n")
+        for i in 0..rep.s2r_only.len() {
+            b.push_str("  - ${rep.s2r_only[i]}\n")
+        }
+    }
+
+    b.to_str() ?? ""
+}

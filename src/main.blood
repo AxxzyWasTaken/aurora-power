@@ -1,0 +1,359 @@
+namespace aurora_power
+
+const USAGE: str = """
+aurora-power - Apple Silicon Linux power profiler, benchmarker & genpd leak detector
+
+USAGE:
+  aurora-power <COMMAND> [OPTIONS]
+
+COMMANDS:
+  snapshot    Capture point-in-time SMC rails, temps, battery, backlight, sleep & CPU freqs
+  bench       Sample power & die temperature over N seconds and compute percentiles
+  compare     Compare two bench JSON files rail-by-rail with die-temp guard & CI gate
+  genpd-diff  Diff cold-boot vs post-S2R pm_genpd_summary / apple_pmgr_boot_census captures
+
+OPTIONS (per command):
+  snapshot [--json] [--sysfs DIR] [--gpu-irq]
+  bench --seconds N [--interval-ms 250] [--label NAME] [--out FILE.json] [--sysfs DIR]
+  compare BASELINE.json CANDIDATE.json [--max-temp-delta 3.0] [--regression-mw 50] [--json]
+  genpd-diff COLD_FILE S2R_FILE [--json]
+
+Run 'aurora-power <COMMAND> --help' for details.
+
+"""
+
+const SNAPSHOT_USAGE: str = """
+USAGE:
+  aurora-power snapshot [--json] [--sysfs DIR] [--gpu-irq]
+
+OPTIONS:
+  --json         Emit structured JSON instead of an aligned table
+  --sysfs DIR    Read sysfs telemetry from DIR instead of /sys
+  --gpu-irq      Measure 1-second GPU IRQ/s delta from /proc/interrupts
+  -h, --help     Show this help message
+
+"""
+
+const BENCH_USAGE: str = """
+USAGE:
+  aurora-power bench --seconds N [--interval-ms 250] [--label NAME] [--out FILE.json] [--sysfs DIR]
+
+OPTIONS:
+  --seconds N        Benchmark duration in seconds (required)
+  --interval-ms MS   Sampling interval in milliseconds (default: 250)
+  --label NAME       Label stored in the benchmark report (default: "run")
+  --out FILE.json    Write pretty-printed BenchReport JSON to FILE.json
+  --sysfs DIR        Read sysfs telemetry from DIR instead of /sys
+  -h, --help         Show this help message
+
+"""
+
+const COMPARE_USAGE: str = """
+USAGE:
+  aurora-power compare BASELINE.json CANDIDATE.json [--max-temp-delta 3.0] [--regression-mw 50] [--json]
+
+OPTIONS:
+  --max-temp-delta C   Warn if |delta_die_temp| exceeds C degrees (default: 3.0)
+  --regression-mw MW   Exit non-zero if median power regresses beyond MW mW (default: 50)
+  --json               Emit structured JSON instead of an aligned table
+  -h, --help           Show this help message
+
+"""
+
+const GENPD_USAGE: str = """
+USAGE:
+  aurora-power genpd-diff COLD_FILE S2R_FILE [--json]
+
+OPTIONS:
+  --json         Emit structured JSON instead of an aligned table
+  -h, --help     Show this help message
+
+"""
+
+/// Writes UTF-8 text to stdout, mapping IoError into a CliError.
+priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { CliError } {
+    try { std.sys.Stdio.write_out(text)? } catch {
+        e => fail CliError { code: 1, message: "stdout write failed: $e" }
+    }
+}
+
+/// Reads an option value either from `--flag=VALUE` or the following argv token.
+priv fn read_flag_value(args: [str], mut i: u64, flag: str) -> str fails { CliError } {
+    let cur = args[i]
+    let eq_prefix = "$flag="
+    if cur.starts_with(eq_prefix) {
+        let v: view str = cur[eq_prefix.len()..]
+        return v.to_owned()
+    }
+    if i + 1 >= args.len() {
+        fail CliError { code: 2, message: "missing value for $flag" }
+    }
+    i += 1
+    args[i].clone()
+}
+
+/// Matches either exact `--flag` or `--flag=...`.
+priv fn matches_flag(arg: str, flag: str) -> bool {
+    arg == flag || arg.starts_with("$flag=")
+}
+
+priv fn parse_u64_flag(val: str, flag: str) -> u64 fails { CliError } {
+    try { std.num.parse_u64(val)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail CliError {
+            code: 2,
+            message: "invalid unsigned integer for $flag: '$val'",
+        }
+    }
+}
+
+priv fn parse_f64_flag(val: str, flag: str) -> f64 fails { CliError } {
+    let parsed = try { std.num.parse_f64(val)? } catch {
+        std.Malformed { .. } => fail CliError {
+            code: 2,
+            message: "invalid number for $flag: '$val'",
+        }
+    }
+    if !parsed.is_finite() || parsed < 0.0 {
+        fail CliError { code: 2, message: "$flag must be a non-negative finite number: '$val'" }
+    }
+    parsed
+}
+
+priv fn cmd_snapshot(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { CliError } {
+    let json_out = false
+    let gpu_irq = false
+    let sysfs_root = "/sys"
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            write_stdout(SNAPSHOT_USAGE)?
+            return 0
+        } else if a == "--json" {
+            json_out = true
+        } else if a == "--gpu-irq" {
+            gpu_irq = true
+        } else if matches_flag(a, "--sysfs") {
+            sysfs_root = read_flag_value(args, mut i, "--sysfs")?
+        } else {
+            fail CliError { code: 2, message: "unknown snapshot argument: $a" }
+        }
+        i += 1
+    }
+
+    let snap = collect_snapshot(sysfs_root, gpu_irq)
+    if json_out {
+        let js = std.json.encode_pretty(snap)
+        write_stdout("$js\n")?
+    } else {
+        write_stdout(format_snapshot_table(snap))?
+    }
+    0
+}
+
+priv fn cmd_bench(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { CliError } {
+    let seconds: Option<u64> = .None
+    let interval_ms: u64 = 250
+    let label = "run"
+    let out_path: Option<str> = .None
+    let sysfs_root = "/sys"
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            write_stdout(BENCH_USAGE)?
+            return 0
+        } else if matches_flag(a, "--seconds") {
+            let v = read_flag_value(args, mut i, "--seconds")?
+            seconds = .Some(parse_u64_flag(v, "--seconds")?)
+        } else if matches_flag(a, "--interval-ms") {
+            let v = read_flag_value(args, mut i, "--interval-ms")?
+            interval_ms = parse_u64_flag(v, "--interval-ms")?
+            if interval_ms == 0 {
+                fail CliError { code: 2, message: "--interval-ms must be >= 1" }
+            }
+        } else if matches_flag(a, "--label") {
+            label = read_flag_value(args, mut i, "--label")?
+        } else if matches_flag(a, "--out") {
+            out_path = .Some(read_flag_value(args, mut i, "--out")?)
+        } else if matches_flag(a, "--sysfs") {
+            sysfs_root = read_flag_value(args, mut i, "--sysfs")?
+        } else {
+            fail CliError { code: 2, message: "unknown bench argument: $a" }
+        }
+        i += 1
+    }
+
+    let .Some(secs) = seconds else {
+        fail CliError { code: 2, message: "bench requires --seconds N" }
+    }
+
+    let rep = run_bench(sysfs_root, secs, interval_ms, label)
+    if out_path is .Some(path) {
+        let js = std.json.encode_pretty(rep)
+        try { std.sys.write_text(path, "$js\n")? } catch {
+            e => fail CliError {
+                code: 1,
+                message: "failed to write $path: $e",
+            }
+        }
+    }
+
+    write_stdout(format_bench_table(rep))?
+    0
+}
+
+priv fn read_bench_file(path: str) -> BenchReport needs { std.sys.Fs } fails { CliError } {
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail CliError {
+            code: 1,
+            message: "failed to read $path ($kind)",
+        }
+        std.Malformed { .. } => fail CliError {
+            code: 1,
+            message: "file is not valid UTF-8: $path",
+        }
+    }
+    try { std.json.decode<BenchReport>(raw)? } catch {
+        e => fail CliError {
+            code: 1,
+            message: "failed to parse BenchReport JSON in $path: ${e.format()}",
+        }
+    }
+}
+
+priv fn cmd_compare(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let positionals: Vec<str> = []
+    let max_temp_delta: f64 = 3.0
+    let regression_mw: f64 = 50.0
+    let json_out = false
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            write_stdout(COMPARE_USAGE)?
+            return 0
+        } else if a == "--json" {
+            json_out = true
+        } else if matches_flag(a, "--max-temp-delta") {
+            let v = read_flag_value(args, mut i, "--max-temp-delta")?
+            max_temp_delta = parse_f64_flag(v, "--max-temp-delta")?
+        } else if matches_flag(a, "--regression-mw") {
+            let v = read_flag_value(args, mut i, "--regression-mw")?
+            regression_mw = parse_f64_flag(v, "--regression-mw")?
+        } else if a.starts_with("-") {
+            fail CliError { code: 2, message: "unknown compare option: $a" }
+        } else {
+            positionals.push(a.clone())
+        }
+        i += 1
+    }
+
+    if positionals.len() != 2 {
+        fail CliError { code: 2, message: "compare requires BASELINE.json and CANDIDATE.json" }
+    }
+
+    let base = read_bench_file(positionals[0])?
+    let cand = read_bench_file(positionals[1])?
+    let cmp = compare_reports(base, cand, max_temp_delta, regression_mw)
+
+    if json_out {
+        let js = std.json.encode_pretty(cmp)
+        write_stdout("$js\n")?
+    } else {
+        write_stdout(format_compare_table(cmp))?
+    }
+
+    if cmp.regressed { 1 } else { 0 }
+}
+
+priv fn read_capture_file(path: str) -> str needs { std.sys.Fs } fails { CliError } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail CliError {
+            code: 1,
+            message: "failed to read $path ($kind)",
+        }
+        std.Malformed { .. } => fail CliError {
+            code: 1,
+            message: "file is not valid UTF-8: $path",
+        }
+    }
+}
+
+priv fn cmd_genpd_diff(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let positionals: Vec<str> = []
+    let json_out = false
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            write_stdout(GENPD_USAGE)?
+            return 0
+        } else if a == "--json" {
+            json_out = true
+        } else if a.starts_with("-") {
+            fail CliError { code: 2, message: "unknown genpd-diff option: $a" }
+        } else {
+            positionals.push(a.clone())
+        }
+        i += 1
+    }
+
+    if positionals.len() != 2 {
+        fail CliError { code: 2, message: "genpd-diff requires COLD_FILE and S2R_FILE" }
+    }
+
+    let cold_txt = read_capture_file(positionals[0])?
+    let s2r_txt = read_capture_file(positionals[1])?
+    let rep = diff_genpd(cold_txt, s2r_txt)
+
+    if json_out {
+        let js = std.json.encode_pretty(rep)
+        write_stdout("$js\n")?
+    } else {
+        write_stdout(format_genpd_diff_table(rep))?
+    }
+    0
+}
+
+/// Dispatches CLI arguments and returns the process exit status (0 = ok, 1 = fail/regression, 2 = usage).
+priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let res = try {
+        if args.len() == 0 {
+            write_stdout(USAGE)?
+            return 0
+        }
+        let cmd = args[0]
+        if cmd == "-h" || cmd == "--help" || cmd == "help" {
+            write_stdout(USAGE)?
+            return 0
+        }
+        let rest = args[1..]
+        if cmd == "snapshot" {
+            cmd_snapshot(rest)?
+        } else if cmd == "bench" {
+            cmd_bench(rest)?
+        } else if cmd == "compare" {
+            cmd_compare(rest)?
+        } else if cmd == "genpd-diff" {
+            cmd_genpd_diff(rest)?
+        } else {
+            fail CliError { code: 2, message: "unknown command '$cmd' (run --help for usage)" }
+        }
+    } catch {
+        CliError { code, message } => {
+            std.sys.Stdio.eprintln("aurora-power: error: $message")
+            code
+        }
+    }
+    res
+}
+
+/// Program entry point.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let args = std.os.args()
+    run_cli(args)
+}

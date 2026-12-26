@@ -1,0 +1,194 @@
+namespace aurora_power
+
+/// A single power rail reading from Apple SMC hwmon or debugfs keys.
+@derive(std.Json, Eq, Show)
+pub struct RailReading {
+    name: str
+    label: str
+    watts: f64
+}
+
+/// A single temperature sensor reading in degrees Celsius.
+@derive(std.Json, Eq, Show)
+pub struct TempReading {
+    name: str
+    label: str
+    celsius: f64
+}
+
+/// Battery telemetry from /sys/class/power_supply/macsmc-battery (or fallback Battery).
+@derive(std.Json, Eq, Show)
+pub struct BatteryReading {
+    status: str
+    capacity_pct: Option<u64>
+    power_w: Option<f64>
+    signed_power_w: Option<f64>
+    energy_wh: Option<f64>
+    voltage_v: Option<f64>
+    est_hours: Option<f64>
+}
+
+/// Backlight brightness telemetry from /sys/class/backlight/*.
+@derive(std.Json, Eq, Show)
+pub struct BacklightReading {
+    name: str
+    brightness: u64
+    max_brightness: u64
+    pct: f64
+}
+
+/// CPU cpufreq policy telemetry from /sys/devices/system/cpu/cpufreq/policy*.
+@derive(std.Json, Eq, Show)
+pub struct CpuPolicyReading {
+    name: str
+    cur_khz: Option<u64>
+    min_khz: Option<u64>
+    max_khz: Option<u64>
+    governor: Option<str>
+}
+
+/// System sleep and suspend statistics from /sys/power/*.
+@derive(std.Json, Eq, Show)
+pub struct SuspendStats {
+    mem_sleep: Option<str>
+    success: Option<u64>
+    fail: Option<u64>
+}
+
+/// Complete point-in-time Apple Silicon power snapshot.
+@derive(std.Json, Eq, Show)
+pub struct Snapshot {
+    sysfs_root: str
+    platform_profile: Option<str>
+    battery: Option<BatteryReading>
+    rails: Vec<RailReading>
+    temps: Vec<TempReading>
+    die_temp_c: Option<f64>
+    backlights: Vec<BacklightReading>
+    suspend: SuspendStats
+    cpu_policies: Vec<CpuPolicyReading>
+    gpu_irq_per_sec: Option<f64>
+}
+
+/// Summary statistics for a series of floating-point samples.
+@derive(Copy, std.Json, Eq, Show)
+pub struct StatsSummary {
+    count: u64
+    min: f64
+    p25: f64
+    median: f64
+    mean: f64
+    p95: f64
+    max: f64
+}
+
+/// Per-rail benchmark statistics.
+@derive(std.Json, Eq, Show)
+pub struct RailBench {
+    name: str
+    label: str
+    watts: StatsSummary
+}
+
+/// Multi-sample power benchmark report serialized to JSON and consumed by compare.
+@derive(std.Json, Eq, Show)
+pub struct BenchReport {
+    label: str
+    duration_s: f64
+    interval_ms: u64
+    sample_count: u64
+    total_power_source: str
+    total_power_w: StatsSummary
+    rails: Vec<RailBench>
+    die_temp_start_c: Option<f64>
+    die_temp_end_c: Option<f64>
+    die_temp_mean_c: Option<f64>
+    battery_pct_start: Option<u64>
+    battery_pct_end: Option<u64>
+    battery_pct_delta: Option<i64>
+}
+
+/// Rail-by-rail comparison between a baseline and candidate benchmark.
+@derive(std.Json, Eq, Show)
+pub struct RailCompare {
+    name: str
+    label: str
+    base_median_w: f64
+    cand_median_w: f64
+    delta_median_w: f64
+    delta_median_pct: Option<f64>
+    base_min_w: f64
+    cand_min_w: f64
+    delta_min_w: f64
+}
+
+/// Full comparison report with die-temperature matching guard and regression verdict.
+@derive(std.Json, Eq, Show)
+pub struct CompareReport {
+    base_label: str
+    cand_label: str
+    total: RailCompare
+    rails: Vec<RailCompare>
+    base_temp_c: Option<f64>
+    cand_temp_c: Option<f64>
+    temp_delta_c: Option<f64>
+    temp_warning: bool
+    max_temp_delta_c: f64
+    regression_mw: f64
+    regressed: bool
+}
+
+/// Attached device entry under a generic power domain.
+@derive(std.Json, Eq, Show)
+pub struct GenpdDevice {
+    name: str
+    runtime_status: str
+}
+
+/// Parsed power domain entry from pm_genpd_summary or apple_pmgr_boot_census.
+@derive(std.Json, Eq, Show)
+pub struct GenpdDomain {
+    name: str
+    state: str
+    perf_state: u64
+    children: Vec<str>
+    devices: Vec<GenpdDevice>
+}
+
+/// State transition between cold-boot and post-S2R captures.
+@derive(std.Json, Eq, Show)
+pub struct GenpdChange {
+    name: str
+    cold_state: str
+    s2r_state: str
+    is_cold_leak: bool
+    note: str
+}
+
+/// Domain still powered on with zero active children or devices.
+@derive(std.Json, Eq, Show)
+pub struct GenpdIdleOn {
+    name: str
+    state: str
+    source: str
+    device_count: u64
+}
+
+/// Full cold-boot vs post-S2R power-domain diff report.
+@derive(std.Json, Eq, Show)
+pub struct GenpdDiffReport {
+    cold_count: u64
+    s2r_count: u64
+    changes: Vec<GenpdChange>
+    cold_idle_on: Vec<GenpdIdleOn>
+    s2r_idle_on: Vec<GenpdIdleOn>
+    cold_only: Vec<str>
+    s2r_only: Vec<str>
+}
+
+/// CLI argument or runtime error with exit code.
+@derive(Eq, Show)
+pub struct CliError {
+    code: u8
+    message: str
+}

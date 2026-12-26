@@ -1,0 +1,289 @@
+namespace aurora_power
+
+/// Accumulator for a single SMC rail's sampled power values during a benchmark.
+priv struct RailBucket {
+    name: str
+    label: str
+    samples: Vec<f64>
+}
+
+/// Finds the total system power (PSTR / Total System Power) rail reading in a snapshot.
+priv fn find_pstr_watts(snap: Snapshot) -> Option<f64> {
+    for i in 0..snap.rails.len() {
+        if is_total_rail(snap.rails[i]) {
+            return .Some(snap.rails[i].watts)
+        }
+    }
+    .None
+}
+
+/// Appends a rail sample into the corresponding bucket (creating it if unseen).
+priv fn push_rail_sample(mut buckets: Vec<RailBucket>, name: str, label: str, watts: f64) {
+    for i in 0..buckets.len() {
+        if buckets[i].name == name {
+            buckets[i].samples.push(watts)
+            return
+        }
+    }
+    let samples: Vec<f64> = []
+    samples.push(watts)
+    buckets.push(RailBucket {
+        name: name.clone(),
+        label: label.clone(),
+        samples: samples,
+    })
+}
+
+/// Filters out isolated zero-watt PSTR glitch readings when non-zero samples exist.
+priv fn filter_pstr_glitches(samples: [f64]) -> Vec<f64> {
+    let nonzero: Vec<f64> = []
+    for i in 0..samples.len() {
+        if samples[i] > 0.001 {
+            nonzero.push(samples[i])
+        }
+    }
+    if nonzero.len() > 0 {
+        nonzero
+    } else {
+        let all: Vec<f64> = []
+        for i in 0..samples.len() {
+            all.push(samples[i])
+        }
+        all
+    }
+}
+
+/// Runs a multi-sample power and thermal benchmark for `seconds` at `interval_ms`.
+priv fn run_bench(
+    sysfs_root: str,
+    seconds: u64,
+    interval_ms: u64,
+    label: str,
+) -> BenchReport needs { std.sys.Fs, std.sys.Clock } {
+    let eff_interval = if interval_ms == 0 { 250 } else { interval_ms }
+    let target_ns = seconds * 1_000_000_000
+    let max_samples = if seconds == 0 {
+        1
+    } else {
+        (seconds * 1000) / eff_interval + 1
+    }
+
+    let t_start = std.sys.Clock.now()
+    let bat_samples: Vec<f64> = []
+    let pstr_samples: Vec<f64> = []
+    let die_temps: Vec<f64> = []
+    let buckets: Vec<RailBucket> = []
+
+    let bat_pct_start: Option<u64> = .None
+    let bat_pct_end: Option<u64> = .None
+    let sample_count: u64 = 0
+
+    loop (i: u64 = 0) {
+        let snap = collect_snapshot(sysfs_root, false)
+        sample_count += 1
+
+        if snap.battery is .Some(bat) {
+            if bat.capacity_pct is .Some(pct) {
+                if bat_pct_start.is_none() {
+                    bat_pct_start = .Some(pct)
+                }
+                bat_pct_end = .Some(pct)
+            }
+            if bat.power_w is .Some(pw) {
+                let is_discharging = to_ascii_lower(bat.status) == "discharging"
+                if is_discharging || pw > 0.001 {
+                    bat_samples.push(pw)
+                }
+            }
+        }
+
+        if find_pstr_watts(snap) is .Some(pstr_w) {
+            pstr_samples.push(pstr_w)
+        }
+
+        for r_idx in 0..snap.rails.len() {
+            let r = snap.rails[r_idx].clone()
+            push_rail_sample(mut buckets, r.name, r.label, r.watts)
+        }
+
+        if snap.die_temp_c is .Some(dt) {
+            die_temps.push(dt)
+        }
+
+        let next_i = i + 1
+        let elapsed = std.sys.Clock.now() - t_start
+        if next_i >= max_samples || (elapsed >= target_ns && target_ns > 0) {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(eff_interval.to_i64()))
+        continue(next_i)
+    }
+
+    let t_end = std.sys.Clock.now()
+    let elapsed_ns = if t_end >= t_start { t_end - t_start } else { 0 }
+    let duration_s = if elapsed_ns > 0 {
+        elapsed_ns.to_f64() / 1_000_000_000.0
+    } else {
+        seconds.to_f64()
+    }
+
+    // Choose total power series: prefer battery draw when present, else PSTR (filtering 0W glitches).
+    let (total_source, total_stats) = if bat_samples.len() > 0 {
+        ("battery", summarize(bat_samples) ?? empty_stats())
+    } else if pstr_samples.len() > 0 {
+        let clean_pstr = filter_pstr_glitches(pstr_samples)
+        ("PSTR", summarize(clean_pstr) ?? empty_stats())
+    } else {
+        ("none", empty_stats())
+    }
+
+    let rail_benches: Vec<RailBench> = []
+    for b_idx in 0..buckets.len() {
+        let b = buckets[b_idx].clone()
+        let series = if b.name == "PSTR" {
+            filter_pstr_glitches(b.samples)
+        } else {
+            b.samples
+        }
+        if summarize(series) is .Some(st) {
+            rail_benches.push(RailBench {
+                name: b.name,
+                label: b.label,
+                watts: st,
+            })
+        }
+    }
+    rail_benches.sort_by { a, b =>
+        let ra = rail_sort_rank(a.name)
+        let rb = rail_sort_rank(b.name)
+        if ra < rb { .Less } else if ra > rb { .Greater } else { std.text.cmp(a.name, b.name) }
+    }
+
+    let temp_start: Option<f64> = if die_temps.len() > 0 { .Some(die_temps[0]) } else { .None }
+    let temp_end: Option<f64> = if die_temps.len() > 0 { .Some(die_temps[die_temps.len() - 1]) } else { .None }
+    let temp_mean: Option<f64> = match summarize(die_temps) {
+        .Some(st) => .Some(st.mean)
+        .None => .None
+    }
+    let bat_delta: Option<i64> = if bat_pct_start is .Some(s) && bat_pct_end is .Some(e) {
+        .Some(e.to_i64() - s.to_i64())
+    } else {
+        .None
+    }
+
+    BenchReport {
+        label: label.clone(),
+        duration_s: duration_s,
+        interval_ms: eff_interval,
+        sample_count: sample_count,
+        total_power_source: total_source,
+        total_power_w: total_stats,
+        rails: rail_benches,
+        die_temp_start_c: temp_start,
+        die_temp_end_c: temp_end,
+        die_temp_mean_c: temp_mean,
+        battery_pct_start: bat_pct_start,
+        battery_pct_end: bat_pct_end,
+        battery_pct_delta: bat_delta,
+    }
+}
+
+/// Computes rail comparison metrics between baseline and candidate StatsSummary.
+priv fn make_rail_compare(
+    name: str,
+    label: str,
+    base: StatsSummary,
+    cand: StatsSummary,
+) -> RailCompare {
+    let delta_med = cand.median - base.median
+    let delta_min = cand.min - base.min
+    let delta_pct: Option<f64> = if base.median.abs() > 0.0001 {
+        .Some((delta_med / base.median) * 100.0)
+    } else {
+        .None
+    }
+    RailCompare {
+        name: name.clone(),
+        label: label.clone(),
+        base_median_w: base.median,
+        cand_median_w: cand.median,
+        delta_median_w: delta_med,
+        delta_median_pct: delta_pct,
+        base_min_w: base.min,
+        cand_min_w: cand.min,
+        delta_min_w: delta_min,
+    }
+}
+
+/// Compares two benchmark reports rail-by-rail with die-temperature matching and regression gate.
+priv fn compare_reports(
+    base: BenchReport,
+    cand: BenchReport,
+    max_temp_delta_c: f64,
+    regression_mw: f64,
+) -> CompareReport {
+    let total = make_rail_compare(
+        "TOTAL",
+        "Total (${base.total_power_source} vs ${cand.total_power_source})",
+        base.total_power_w,
+        cand.total_power_w,
+    )
+
+    let rail_cmps: Vec<RailCompare> = []
+    let seen: Set<str> = Set.new()
+
+    for i in 0..base.rails.len() {
+        let br = base.rails[i].clone()
+        let _ = seen.insert(br.name.clone())
+        let matched_cand: Option<RailBench> = .None
+        for j in 0..cand.rails.len() {
+            if cand.rails[j].name == br.name {
+                matched_cand = .Some(cand.rails[j].clone())
+                break
+            }
+        }
+        let cw = match matched_cand {
+            .Some(cr) => cr.watts
+            .None => empty_stats()
+        }
+        rail_cmps.push(make_rail_compare(br.name, br.label, br.watts, cw))
+    }
+
+    for j in 0..cand.rails.len() {
+        let cr = cand.rails[j].clone()
+        if !seen.contains(cr.name) {
+            rail_cmps.push(make_rail_compare(cr.name, cr.label, empty_stats(), cr.watts))
+        }
+    }
+
+    rail_cmps.sort_by { a, b =>
+        let ra = rail_sort_rank(a.name)
+        let rb = rail_sort_rank(b.name)
+        if ra < rb { .Less } else if ra > rb { .Greater } else { std.text.cmp(a.name, b.name) }
+    }
+
+    let temp_delta: Option<f64> = if base.die_temp_mean_c is .Some(bt) && cand.die_temp_mean_c is .Some(ct) {
+        .Some(ct - bt)
+    } else {
+        .None
+    }
+    let temp_warning = match temp_delta {
+        .Some(dt) => dt.abs() > max_temp_delta_c
+        .None => false
+    }
+    let regressed = (total.delta_median_w * 1000.0) > regression_mw
+
+    CompareReport {
+        base_label: base.label.clone(),
+        cand_label: cand.label.clone(),
+        total: total,
+        rails: rail_cmps,
+        base_temp_c: base.die_temp_mean_c,
+        cand_temp_c: cand.die_temp_mean_c,
+        temp_delta_c: temp_delta,
+        temp_warning: temp_warning,
+        max_temp_delta_c: max_temp_delta_c,
+        regression_mw: regression_mw,
+        regressed: regressed,
+    }
+}

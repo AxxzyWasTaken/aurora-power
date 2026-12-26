@@ -1,0 +1,335 @@
+namespace aurora_power
+
+/// Returns true if a line is a table header or divider in pm_genpd_summary or boot census.
+priv fn is_genpd_header_line(trimmed: str) -> bool {
+    if trimmed.is_empty() { return true }
+    if trimmed.starts_with("---") || trimmed.starts_with("===") || trimmed.starts_with("#") {
+        return true
+    }
+    let low = to_ascii_lower(trimmed)
+    if low.starts_with("domain ") && low.contains("status") { return true }
+    if low.starts_with("/device") && low.contains("runtime status") { return true }
+    false
+}
+
+/// Returns true if a token represents a known pm_genpd or apple_pmgr power state.
+priv fn is_known_power_state(tok: str) -> bool {
+    let low = to_ascii_lower(tok)
+    low == "on"
+        || low == "off"
+        || low.starts_with("off-")
+        || low == "active"
+        || low == "clkgate"
+        || low == "pwrgate"
+        || low == "retention"
+}
+
+/// Normalizes a power state token for display and comparison.
+priv fn normalize_power_state(tok: str) -> str {
+    let low = to_ascii_lower(tok)
+    if low == "clkgate" { return "CLKGATE" }
+    if low == "pwrgate" { return "PWRGATE" }
+    if low == "active" { return "ACTIVE" }
+    if low == "on" { return "on" }
+    if low == "off" || low.starts_with("off-") { return low }
+    tok.clone()
+}
+
+/// Returns true if a runtime PM status token belongs to a device line in pm_genpd_summary.
+priv fn is_rtpm_status(tok: str) -> bool {
+    let low = to_ascii_lower(tok)
+    low == "active"
+        || low == "suspended"
+        || low == "suspending"
+        || low == "resuming"
+        || low == "unsupported"
+        || low == "error"
+}
+
+/// Power-draw rank for classifying cold-boot vs post-S2R transitions.
+priv fn state_power_rank(state: str) -> u64 {
+    let low = to_ascii_lower(state)
+    if low == "on" || low == "active" { return 3 }
+    if low == "clkgate" || low == "retention" { return 2 }
+    if low == "off" || low.starts_with("off-") || low == "pwrgate" { return 0 }
+    1
+}
+
+/// Returns true if a domain state is powered on / active.
+priv fn is_state_on(state: str) -> bool {
+    let low = to_ascii_lower(state)
+    low == "on" || low == "active"
+}
+
+/// Strips a trailing ':' from a domain token (e.g. "dispext0_cpu:" -> "dispext0_cpu").
+priv fn strip_trailing_colon(s: str) -> str {
+    if s.ends_with(":") && s.len() > 1 {
+        let sub: view str = s[..(s.len() - 1)]
+        sub.to_owned()
+    } else {
+        s.clone()
+    }
+}
+
+/// Tries to parse a key=value or tabular apple_pmgr_boot_census line.
+priv fn try_parse_census_line(trimmed: str) -> Option<GenpdDomain> {
+    // Format A: "domain=foo state=CLKGATE ..." or "ps=foo actual=PWRGATE ..."
+    let toks = split_ws(trimmed)
+    let kv_name: Option<str> = .None
+    let kv_state: Option<str> = .None
+    for i in 0..toks.len() {
+        let tok = toks[i]
+        if tok.starts_with("domain=") || tok.starts_with("ps=") || tok.starts_with("name=") {
+            if (try tok.find("=")).ok() is .Some(eq) {
+                let v: view str = tok[(eq + 1)..]
+                if !v.is_empty() { kv_name = .Some(v.to_owned()) }
+            }
+        } else if tok.starts_with("state=") || tok.starts_with("actual=") {
+            if (try tok.find("=")).ok() is .Some(eq) {
+                let v: view str = tok[(eq + 1)..]
+                if is_known_power_state(v.to_owned()) {
+                    kv_state = .Some(normalize_power_state(v.to_owned()))
+                }
+            }
+        }
+    }
+    if kv_name is .Some(n) && kv_state is .Some(st) {
+        return .Some(GenpdDomain {
+            name: n,
+            state: st,
+            perf_state: 0,
+            children: [],
+            devices: [],
+        })
+    }
+
+    // Format B: "<domain>[:] <optional-hex> <CLKGATE|PWRGATE|ACTIVE|on|off-0> [perf]"
+    // Also supports optional prefix "apple_pmgr_boot_census:"
+    if toks.len() < 2 { return .None }
+    let start_idx: u64 = if to_ascii_lower(toks[0]).contains("boot_census") { 1 } else { 0 }
+    if toks.len() < start_idx + 2 { return .None }
+
+    let dname = strip_trailing_colon(toks[start_idx])
+    if dname.is_empty() || dname.starts_with("/") { return .None }
+
+    // Search remaining tokens for the power state token.
+    for i in (start_idx + 1)..toks.len() {
+        if is_known_power_state(toks[i]) {
+            let st = normalize_power_state(toks[i])
+            let perf: u64 = if i + 1 < toks.len() {
+                parse_trimmed_u64(toks[i + 1]) ?? 0
+            } else {
+                0
+            }
+            return .Some(GenpdDomain {
+                name: dname,
+                state: st,
+                perf_state: perf,
+                children: [],
+                devices: [],
+            })
+        }
+    }
+    .None
+}
+
+/// Inserts or updates a domain in `domains`, preserving existing children/devices if re-seen.
+priv fn upsert_domain(mut domains: Vec<GenpdDomain>, move dom: GenpdDomain) -> u64 {
+    for i in 0..domains.len() {
+        if domains[i].name == dom.name {
+            domains[i].state = dom.state
+            if dom.perf_state > 0 {
+                domains[i].perf_state = dom.perf_state
+            }
+            return i
+        }
+    }
+    let idx = domains.len()
+    domains.push(move dom)
+    idx
+}
+
+/// Parses Linux `pm_genpd_summary` and/or `apple_pmgr_boot_census` text into domain records.
+priv fn parse_genpd_summary(text: str) -> Vec<GenpdDomain> {
+    let domains: Vec<GenpdDomain> = []
+    let current_idx: Option<u64> = .None
+    let lines = text.lines()
+
+    for line in lines {
+        let trimmed = line.trim()
+        if is_genpd_header_line(trimmed) { continue }
+        let indent = leading_spaces(line)
+
+        if indent == 0 {
+            if try_parse_census_line(trimmed) is .Some(dom) {
+                let idx = upsert_domain(mut domains, move dom)
+                current_idx = .Some(idx)
+            }
+            continue
+        }
+
+        // Indented line: either child-domain list or attached device under current domain.
+        let .Some(cur) = current_idx else {
+            // Standalone indented census line outside any genpd domain.
+            if try_parse_census_line(trimmed) is .Some(dom) {
+                let idx = upsert_domain(mut domains, move dom)
+                current_idx = .Some(idx)
+            }
+            continue
+        }
+
+        let toks = split_ws(trimmed)
+        if toks.len() == 0 { continue }
+
+        // Device lines in pm_genpd_summary have indent ~4 and token[1] is runtime status
+        // (or token[0] starts with "/devices/").
+        let is_device = (toks.len() >= 2 && is_rtpm_status(toks[1]))
+            || toks[0].starts_with("/devices/")
+
+        if is_device {
+            let dev_name = toks[0].clone()
+            let rt_status = if toks.len() >= 2 { to_ascii_lower(toks[1]) } else { "unknown" }
+            domains[cur].devices.push(GenpdDevice {
+                name: dev_name,
+                runtime_status: rt_status,
+            })
+        } else if indent >= 16 || trimmed.contains(",") || toks.len() == 1 {
+            // Comma-separated child domain names (48-space indent in kernel genpd_summary_one).
+            let parts = trimmed.split(",")
+            for p in parts {
+                let child = p.trim()
+                if !child.is_empty() {
+                    domains[cur].children.push(child)
+                }
+            }
+        }
+    }
+
+    domains
+}
+
+/// Finds all domains that are `on`/`ACTIVE` with zero active child domains and zero active devices.
+priv fn find_idle_on_domains(domains: [GenpdDomain], source: str) -> Vec<GenpdIdleOn> {
+    let state_by_name: Map<str, str> = Map.new()
+    for i in 0..domains.len() {
+        state_by_name.insert(domains[i].name.clone(), domains[i].state.clone())
+    }
+
+    let out: Vec<GenpdIdleOn> = []
+    for i in 0..domains.len() {
+        let d = domains[i].clone()
+        if !is_state_on(d.state) { continue }
+
+        let has_active_child = for c_idx in 0..d.children.len() {
+            let cname = d.children[c_idx]
+            if state_by_name.get_view(cname) is .Some(cst) {
+                if is_state_on(cst.to_owned()) {
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        if has_active_child { continue }
+
+        let has_active_dev = for dev_idx in 0..d.devices.len() {
+            if d.devices[dev_idx].runtime_status == "active" {
+                break true
+            }
+        } else {
+            false
+        }
+        if has_active_dev { continue }
+
+        out.push(GenpdIdleOn {
+            name: d.name,
+            state: d.state,
+            source: source.clone(),
+            device_count: d.devices.len(),
+        })
+    }
+
+    out.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    out
+}
+
+/// Diffs a cold-boot capture against a post-S2R capture to detect state changes and power leaks.
+priv fn diff_genpd(cold_text: str, s2r_text: str) -> GenpdDiffReport {
+    let cold_doms = parse_genpd_summary(cold_text)
+    let s2r_doms = parse_genpd_summary(s2r_text)
+
+    let cold_map: Map<str, str> = Map.new()
+    for i in 0..cold_doms.len() {
+        cold_map.insert(cold_doms[i].name.clone(), cold_doms[i].state.clone())
+    }
+    let s2r_map: Map<str, str> = Map.new()
+    for i in 0..s2r_doms.len() {
+        s2r_map.insert(s2r_doms[i].name.clone(), s2r_doms[i].state.clone())
+    }
+
+    let changes: Vec<GenpdChange> = []
+    let cold_only: Vec<str> = []
+    let s2r_only: Vec<str> = []
+
+    for i in 0..cold_doms.len() {
+        let name = cold_doms[i].name.clone()
+        let cstate = cold_doms[i].state.clone()
+        if s2r_map.get_view(name) is .Some(sstate_v) {
+            let sstate = sstate_v.to_owned()
+            if cstate != sstate {
+                let rc = state_power_rank(cstate)
+                let rs = state_power_rank(sstate)
+                let is_leak = rc > rs
+                let note = if is_leak {
+                    "COLD-BOOT LEAK (stayed higher power until S2R)"
+                } else if rs > rc {
+                    "post-S2R wake (higher power after S2R)"
+                } else {
+                    "state changed"
+                }
+                changes.push(GenpdChange {
+                    name: name,
+                    cold_state: cstate,
+                    s2r_state: sstate,
+                    is_cold_leak: is_leak,
+                    note: note,
+                })
+            }
+        } else {
+            cold_only.push(name)
+        }
+    }
+
+    for i in 0..s2r_doms.len() {
+        let name = s2r_doms[i].name.clone()
+        if !cold_map.contains(name) {
+            s2r_only.push(name)
+        }
+    }
+
+    // Sort cold-boot leaks first, then alphabetically by domain name.
+    changes.sort_by { a, b =>
+        if a.is_cold_leak && !b.is_cold_leak {
+            .Less
+        } else if !a.is_cold_leak && b.is_cold_leak {
+            .Greater
+        } else {
+            std.text.cmp(a.name, b.name)
+        }
+    }
+    cold_only.sort_by { a, b => std.text.cmp(a, b) }
+    s2r_only.sort_by { a, b => std.text.cmp(a, b) }
+
+    let cold_idle_on = find_idle_on_domains(cold_doms, "cold")
+    let s2r_idle_on = find_idle_on_domains(s2r_doms, "s2r")
+
+    GenpdDiffReport {
+        cold_count: cold_doms.len(),
+        s2r_count: s2r_doms.len(),
+        changes: changes,
+        cold_idle_on: cold_idle_on,
+        s2r_idle_on: s2r_idle_on,
+        cold_only: cold_only,
+        s2r_only: s2r_only,
+    }
+}

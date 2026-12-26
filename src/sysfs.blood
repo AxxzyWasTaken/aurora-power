@@ -1,0 +1,512 @@
+namespace aurora_power
+
+/// Reads a sysfs file as trimmed UTF-8 text, returning `.None` if absent or unreadable.
+priv fn read_sysfs_trimmed(path: str) -> Option<str> needs { std.sys.Fs } {
+    let raw = (try std.sys.Fs.read_text(path)).ok()
+    let .Some(text) = raw else { return .None }
+    let trimmed = text.trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}
+
+/// Lists a directory, returning an empty Vec if absent or unreadable.
+priv fn list_dir_quiet(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    (try std.sys.Fs.list(dir)).ok() ?? []
+}
+
+/// Extracts a trailing numeric index from names like "policy12" or "power3_input".
+priv fn parse_numeric_middle(name: str, prefix: str, suffix: str) -> Option<u64> {
+    if !name.starts_with(prefix) || !name.ends_with(suffix) { return .None }
+    if name.len() <= prefix.len() + suffix.len() { return .None }
+    let mid: view str = name[prefix.len()..(name.len() - suffix.len())]
+    if !is_all_digits(mid.to_owned()) { return .None }
+    (try std.num.parse_u64(mid.to_owned())).ok()
+}
+
+/// Maps known Apple SMC hwmon labels to canonical short rail names.
+priv fn canonical_rail_name(label: str) -> str {
+    let upper_keys: [str; 8] = [
+        "PSTR", "PHPC", "PSVR", "PMVC", "PDBR", "P5SR", "PPMC", "PPSC"
+    ]
+    for i in 0..upper_keys.len() {
+        let k = upper_keys[i]
+        if label.contains(k) { return k.clone() }
+    }
+    let low = to_ascii_lower(label)
+    if low.contains("total system") { return "PSTR" }
+    label.clone()
+}
+
+/// Returns true if a rail represents total system power (PSTR / Total System Power).
+priv fn is_total_rail(r: RailReading) -> bool {
+    if r.name == "PSTR" { return true }
+    let low = to_ascii_lower(r.label)
+    low.contains("total system") || low.contains("pstr")
+}
+
+/// Priority ordering for Apple SMC power rails so key rails appear first in tables.
+priv fn rail_sort_rank(name: str) -> u64 {
+    if name == "PSTR" { return 0 }
+    if name == "PHPC" { return 1 }
+    if name == "PSVR" { return 2 }
+    if name == "PMVC" { return 3 }
+    if name == "PDBR" { return 4 }
+    if name == "P5SR" { return 5 }
+    if name == "PPMC" { return 6 }
+    if name == "PPSC" { return 7 }
+    let low = to_ascii_lower(name)
+    if low.contains("dram") { return 8 }
+    if low.contains("heatpipe") { return 9 }
+    if low.contains("3.8v") { return 10 }
+    100
+}
+
+/// Comparator for sorting RailReadings deterministically.
+priv fn cmp_rail(a: RailReading, b: RailReading) -> Ordering {
+    let ra = rail_sort_rank(a.name)
+    let rb = rail_sort_rank(b.name)
+    if ra < rb { return .Less }
+    if ra > rb { return .Greater }
+    let c = std.text.cmp(a.name, b.name)
+    if c != .Equal { return c }
+    std.text.cmp(a.label, b.label)
+}
+
+/// Returns true if a temperature label looks like a CPU/SoC die sensor.
+priv fn is_die_temp_label(label: str) -> bool {
+    let low = to_ascii_lower(label)
+    low.contains("die")
+        || low.contains("soc")
+        || low.contains("cpu")
+        || low.contains("p-core")
+        || low.contains("e-core")
+        || low.contains("pmgr")
+        || low.starts_with("tpx")
+        || low.starts_with("tex")
+        || low.starts_with("tp0")
+        || low.starts_with("te0")
+}
+
+/// Returns true if a key name in debugfs macsmc-hwmon/keys is a tracked SMC power rail.
+priv fn is_tracked_smc_key(k: str) -> bool {
+    k == "PSTR"
+        || k == "PHPC"
+        || k == "PSVR"
+        || k == "PMVC"
+        || k == "PDBR"
+        || k == "P5SR"
+        || k == "PPMC"
+        || k == "PPSC"
+}
+
+/// Reads SMC hwmon power rails and temperatures from `<sysfs>/class/hwmon/hwmon*`.
+priv fn read_hwmon(sysfs_root: str) -> (Vec<RailReading>, Vec<TempReading>) needs { std.sys.Fs } {
+    let rails: Vec<RailReading> = []
+    let temps: Vec<TempReading> = []
+    let seen_rails: Set<str> = Set.new()
+
+    let hwmon_dir = std.path.join(sysfs_root, "class/hwmon")
+    let entries = list_dir_quiet(hwmon_dir)
+    for e in entries {
+        if !e.name.starts_with("hwmon") { continue }
+        let dev_dir = std.path.join(hwmon_dir, e.name)
+        let dev_name = read_sysfs_trimmed(std.path.join(dev_dir, "name")) ?? ""
+        let low_name = to_ascii_lower(dev_name)
+        if !low_name.starts_with("macsmc") && !low_name.contains("smc") {
+            continue
+        }
+
+        let files = list_dir_quiet(dev_dir)
+        for f in files {
+            if parse_numeric_middle(f.name, "power", "_input") is .Some(idx) {
+                let raw_s = read_sysfs_trimmed(std.path.join(dev_dir, f.name))
+                if raw_s is .Some(s) {
+                    if parse_trimmed_i64(s) is .Some(uw) {
+                        let lbl_path = std.path.join(dev_dir, "power${idx}_label")
+                        let label = read_sysfs_trimmed(lbl_path) ?? "power${idx}"
+                        let cname = canonical_rail_name(label)
+                        let watts = uw.to_f64() / 1_000_000.0
+                        let _ = seen_rails.insert(cname.clone())
+                        rails.push(RailReading {
+                            name: cname,
+                            label: label,
+                            watts: watts,
+                        })
+                    }
+                }
+            } else if parse_numeric_middle(f.name, "temp", "_input") is .Some(idx) {
+                let raw_s = read_sysfs_trimmed(std.path.join(dev_dir, f.name))
+                if raw_s is .Some(s) {
+                    if parse_trimmed_i64(s) is .Some(mc) {
+                        let lbl_path = std.path.join(dev_dir, "temp${idx}_label")
+                        let label = read_sysfs_trimmed(lbl_path) ?? "temp${idx}"
+                        let celsius = mc.to_f64() / 1000.0
+                        temps.push(TempReading {
+                            name: "temp${idx}",
+                            label: label,
+                            celsius: celsius,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    // Optional enrichment from debugfs macsmc-hwmon/keys (mW values) when present.
+    let keys_path = std.path.join(sysfs_root, "kernel/debug/macsmc-hwmon/keys")
+    if (try std.sys.Fs.read_text(keys_path)).ok() is .Some(txt) {
+        let lines = txt.lines()
+        for line in lines {
+            let parts = split_ws(line)
+            if parts.len() >= 6 {
+                let key = parts[1].clone()
+                if is_tracked_smc_key(key) && !seen_rails.contains(key) {
+                    let last = parts[parts.len() - 1].clone()
+                    if parse_trimmed_i64(last) is .Some(mw) {
+                        let _ = seen_rails.insert(key.clone())
+                        rails.push(RailReading {
+                            name: key.clone(),
+                            label: key,
+                            watts: mw.to_f64() / 1000.0,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    rails.sort_by { a, b => cmp_rail(a, b) }
+    temps.sort_by { a, b => std.text.cmp(a.label, b.label) }
+    (rails, temps)
+}
+
+/// Computes aggregate SoC die temperature (°C), ignoring powered-off sensors (<= 5°C).
+priv fn compute_die_temp(sysfs_root: str, temps: [TempReading]) -> Option<f64> needs { std.sys.Fs } {
+    // 1. Prefer explicit die/SoC/CPU sensors from macsmc hwmon above 5 C.
+    let die_sum: f64 = 0.0
+    let die_cnt: u64 = 0
+    for i in 0..temps.len() {
+        let t = temps[i].celsius
+        if t > 5.0 && t < 150.0 && is_die_temp_label(temps[i].label) {
+            die_sum = die_sum + t
+            die_cnt += 1
+        }
+    }
+    if die_cnt > 0 {
+        return .Some(die_sum / die_cnt.to_f64())
+    }
+
+    // 2. Check /sys/class/thermal/thermal_zone* for macsmc_soc_die / soc-die.
+    let tz_dir = std.path.join(sysfs_root, "class/thermal")
+    let zones = list_dir_quiet(tz_dir)
+    for z in zones {
+        if !z.name.starts_with("thermal_zone") { continue }
+        let zdir = std.path.join(tz_dir, z.name)
+        let ztype = to_ascii_lower(read_sysfs_trimmed(std.path.join(zdir, "type")) ?? "")
+        if ztype.contains("soc") || ztype.contains("die") || ztype.contains("macsmc") {
+            if read_sysfs_trimmed(std.path.join(zdir, "temp")) is .Some(ts) {
+                if parse_trimmed_i64(ts) is .Some(mc) {
+                    let c = mc.to_f64() / 1000.0
+                    if c > 5.0 && c < 150.0 {
+                        return .Some(c)
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Fallback: mean of all valid positive hwmon temps > 5 C.
+    let all_sum: f64 = 0.0
+    let all_cnt: u64 = 0
+    for i in 0..temps.len() {
+        let t = temps[i].celsius
+        if t > 5.0 && t < 150.0 {
+            all_sum = all_sum + t
+            all_cnt += 1
+        }
+    }
+    if all_cnt > 0 {
+        .Some(all_sum / all_cnt.to_f64())
+    } else {
+        .None
+    }
+}
+
+/// Reads battery telemetry from macsmc-battery (or any Battery power_supply).
+priv fn read_battery(sysfs_root: str) -> Option<BatteryReading> needs { std.sys.Fs } {
+    let ps_root = std.path.join(sysfs_root, "class/power_supply")
+    let mac_bat = std.path.join(ps_root, "macsmc-battery")
+    let bat_dir: Option<str> = if (try std.sys.Fs.exists(mac_bat)).ok() ?? false {
+        .Some(mac_bat)
+    } else {
+        let entries = list_dir_quiet(ps_root)
+        let found: Option<str> = .None
+        for e in entries {
+            let candidate = std.path.join(ps_root, e.name)
+            let ptype = read_sysfs_trimmed(std.path.join(candidate, "type")) ?? ""
+            if ptype == "Battery" {
+                found = .Some(candidate)
+                break
+            }
+        }
+        found
+    }
+
+    let .Some(dir) = bat_dir else { return .None }
+    let status = read_sysfs_trimmed(std.path.join(dir, "status")) ?? "Unknown"
+    let capacity_pct: Option<u64> = match read_sysfs_trimmed(std.path.join(dir, "capacity")) {
+        .Some(s) => parse_trimmed_u64(s)
+        .None => .None
+    }
+    let signed_power_w: Option<f64> = match read_sysfs_trimmed(std.path.join(dir, "power_now")) {
+        .Some(s) => match parse_trimmed_i64(s) {
+            .Some(uw) => .Some(uw.to_f64() / 1_000_000.0)
+            .None => .None
+        }
+        .None => .None
+    }
+    let power_w: Option<f64> = match signed_power_w {
+        .Some(w) => .Some(w.abs())
+        .None => .None
+    }
+    let energy_wh: Option<f64> = match read_sysfs_trimmed(std.path.join(dir, "energy_now")) {
+        .Some(s) => match parse_trimmed_u64(s) {
+            .Some(uwh) => .Some(uwh.to_f64() / 1_000_000.0)
+            .None => .None
+        }
+        .None => .None
+    }
+    let voltage_v: Option<f64> = match read_sysfs_trimmed(std.path.join(dir, "voltage_now")) {
+        .Some(s) => match parse_trimmed_u64(s) {
+            .Some(uv) => .Some(uv.to_f64() / 1_000_000.0)
+            .None => .None
+        }
+        .None => .None
+    }
+    let est_hours: Option<f64> = if energy_wh is .Some(ewh) && power_w is .Some(pw) && ewh > 0.0 && pw > 0.001 {
+        .Some(ewh / pw)
+    } else {
+        .None
+    }
+
+    .Some(BatteryReading {
+        status: status,
+        capacity_pct: capacity_pct,
+        power_w: power_w,
+        signed_power_w: signed_power_w,
+        energy_wh: energy_wh,
+        voltage_v: voltage_v,
+        est_hours: est_hours,
+    })
+}
+
+/// Reads all backlight devices under `<sysfs>/class/backlight/*`.
+priv fn read_backlights(sysfs_root: str) -> Vec<BacklightReading> needs { std.sys.Fs } {
+    let out: Vec<BacklightReading> = []
+    let bl_dir = std.path.join(sysfs_root, "class/backlight")
+    let entries = list_dir_quiet(bl_dir)
+    for e in entries {
+        let d = std.path.join(bl_dir, e.name)
+        let br_opt: Option<u64> = match read_sysfs_trimmed(std.path.join(d, "brightness")) {
+            .Some(s) => parse_trimmed_u64(s)
+            .None => .None
+        }
+        let max_opt: Option<u64> = match read_sysfs_trimmed(std.path.join(d, "max_brightness")) {
+            .Some(s) => parse_trimmed_u64(s)
+            .None => .None
+        }
+        if br_opt is .Some(br) && max_opt is .Some(mx) {
+            let pct = if mx > 0 { br.to_f64() * 100.0 / mx.to_f64() } else { 0.0 }
+            out.push(BacklightReading {
+                name: e.name.clone(),
+                brightness: br,
+                max_brightness: mx,
+                pct: pct,
+            })
+        }
+    }
+    out.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    out
+}
+
+/// Reads platform_profile from ACPI or Linux platform-profile class.
+priv fn read_platform_profile(sysfs_root: str) -> Option<str> needs { std.sys.Fs } {
+    let acpi_p = std.path.join(sysfs_root, "firmware/acpi/platform_profile")
+    if read_sysfs_trimmed(acpi_p) is .Some(v) {
+        return .Some(v)
+    }
+    let pp_dir = std.path.join(sysfs_root, "class/platform-profile")
+    let entries = list_dir_quiet(pp_dir)
+    for e in entries {
+        let p = std.path.join(std.path.join(pp_dir, e.name), "profile")
+        if read_sysfs_trimmed(p) is .Some(v) {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+/// Reads /sys/power/mem_sleep and /sys/power/suspend_stats/{success,fail}.
+priv fn read_suspend_stats(sysfs_root: str) -> SuspendStats needs { std.sys.Fs } {
+    let mem_sleep = read_sysfs_trimmed(std.path.join(sysfs_root, "power/mem_sleep"))
+    let success: Option<u64> = match read_sysfs_trimmed(std.path.join(sysfs_root, "power/suspend_stats/success")) {
+        .Some(s) => parse_trimmed_u64(s)
+        .None => .None
+    }
+    let fail_cnt: Option<u64> = match read_sysfs_trimmed(std.path.join(sysfs_root, "power/suspend_stats/fail")) {
+        .Some(s) => parse_trimmed_u64(s)
+        .None => .None
+    }
+    SuspendStats {
+        mem_sleep: mem_sleep,
+        success: success,
+        fail: fail_cnt,
+    }
+}
+
+/// Numeric comparator for cpufreq policy names ("policy0", "policy1", "policy10").
+priv fn cmp_policy(a: CpuPolicyReading, b: CpuPolicyReading) -> Ordering {
+    let na = parse_numeric_middle(a.name, "policy", "")
+    let nb = parse_numeric_middle(b.name, "policy", "")
+    if na is .Some(ia) && nb is .Some(ib) {
+        if ia < ib { return .Less }
+        if ia > ib { return .Greater }
+        return .Equal
+    }
+    std.text.cmp(a.name, b.name)
+}
+
+/// Reads CPU frequency policies under `<sysfs>/devices/system/cpu/cpufreq/policy*`.
+priv fn read_cpu_policies(sysfs_root: str) -> Vec<CpuPolicyReading> needs { std.sys.Fs } {
+    let out: Vec<CpuPolicyReading> = []
+    let cpufreq_dir = std.path.join(sysfs_root, "devices/system/cpu/cpufreq")
+    let entries = list_dir_quiet(cpufreq_dir)
+    for e in entries {
+        if !e.name.starts_with("policy") { continue }
+        let d = std.path.join(cpufreq_dir, e.name)
+        let cur: Option<u64> = match read_sysfs_trimmed(std.path.join(d, "scaling_cur_freq")) {
+            .Some(s) => parse_trimmed_u64(s)
+            .None => match read_sysfs_trimmed(std.path.join(d, "cpuinfo_cur_freq")) {
+                .Some(s2) => parse_trimmed_u64(s2)
+                .None => .None
+            }
+        }
+        let min_f: Option<u64> = match read_sysfs_trimmed(std.path.join(d, "scaling_min_freq")) {
+            .Some(s) => parse_trimmed_u64(s)
+            .None => .None
+        }
+        let max_f: Option<u64> = match read_sysfs_trimmed(std.path.join(d, "scaling_max_freq")) {
+            .Some(s) => parse_trimmed_u64(s)
+            .None => .None
+        }
+        let gov = read_sysfs_trimmed(std.path.join(d, "scaling_governor"))
+        out.push(CpuPolicyReading {
+            name: e.name.clone(),
+            cur_khz: cur,
+            min_khz: min_f,
+            max_khz: max_f,
+            governor: gov,
+        })
+    }
+    out.sort_by { a, b => cmp_policy(a, b) }
+    out
+}
+
+/// Returns true if a `/proc/interrupts` line corresponds to an Apple Silicon GPU IRQ.
+priv fn is_gpu_irq_line(line: str) -> bool {
+    let low = to_ascii_lower(line)
+    low.contains("mailbox-recv")
+        || low.contains("drm_aurora")
+        || low.contains("asahi")
+        || low.contains("agx")
+        || low.contains(".gpu")
+}
+
+/// Parses GPU IRQ totals from the contents of `/proc/interrupts`.
+priv fn parse_gpu_irq_total(interrupts_text: str) -> Option<u64> {
+    let total: u64 = 0
+    let matched = false
+    let lines = interrupts_text.lines()
+    for line in lines {
+        if !is_gpu_irq_line(line) { continue }
+        let toks = split_ws(line)
+        if toks.len() < 2 { continue }
+        let line_sum: u64 = 0
+        let found_num = false
+        for i in 1..toks.len() {
+            if is_all_digits(toks[i]) {
+                if parse_trimmed_u64(toks[i]) is .Some(v) {
+                    line_sum += v
+                    found_num = true
+                }
+            } else {
+                break
+            }
+        }
+        if found_num {
+            total += line_sum
+            matched = true
+        }
+    }
+    if matched { .Some(total) } else { .None }
+}
+
+/// Resolves `/proc/interrupts` (using `<sysfs>/proc/interrupts` for custom sysfs roots).
+priv fn interrupts_path_for(sysfs_root: str) -> str {
+    if sysfs_root == "/sys" || sysfs_root == "/sys/" {
+        "/proc/interrupts"
+    } else {
+        std.path.join(sysfs_root, "proc/interrupts")
+    }
+}
+
+/// Measures GPU IRQ/s over a 1-second interval via `std.sys.Clock`.
+priv fn measure_gpu_irq_per_sec(sysfs_root: str) -> Option<f64> needs { std.sys.Fs, std.sys.Clock } {
+    let ipath = interrupts_path_for(sysfs_root)
+    let t0_txt = (try std.sys.Fs.read_text(ipath)).ok()
+    let .Some(txt0) = t0_txt else { return .None }
+    let .Some(c0) = parse_gpu_irq_total(txt0) else { return .None }
+
+    let t0 = std.sys.Clock.now()
+    std.sys.Clock.sleep(std.time.millis(1000))
+    let t1 = std.sys.Clock.now()
+
+    let t1_txt = (try std.sys.Fs.read_text(ipath)).ok()
+    let .Some(txt1) = t1_txt else { return .None }
+    let .Some(c1) = parse_gpu_irq_total(txt1) else { return .None }
+
+    let dt_s = if t1 > t0 {
+        (t1 - t0).to_f64() / 1_000_000_000.0
+    } else {
+        1.0
+    }
+    let delta = if c1 >= c0 { c1 - c0 } else { 0 }
+    .Some(delta.to_f64() / dt_s)
+}
+
+/// Captures a full point-in-time Apple Silicon power snapshot.
+priv fn collect_snapshot(sysfs_root: str, include_gpu_irq: bool) -> Snapshot needs { std.sys.Fs, std.sys.Clock } {
+    let (rails, temps) = read_hwmon(sysfs_root)
+    let die_temp_c = compute_die_temp(sysfs_root, temps)
+    let battery = read_battery(sysfs_root)
+    let backlights = read_backlights(sysfs_root)
+    let platform_profile = read_platform_profile(sysfs_root)
+    let suspend = read_suspend_stats(sysfs_root)
+    let cpu_policies = read_cpu_policies(sysfs_root)
+    let gpu_irq_per_sec: Option<f64> = if include_gpu_irq {
+        measure_gpu_irq_per_sec(sysfs_root)
+    } else {
+        .None
+    }
+    Snapshot {
+        sysfs_root: sysfs_root.clone(),
+        platform_profile: platform_profile,
+        battery: battery,
+        rails: rails,
+        temps: temps,
+        die_temp_c: die_temp_c,
+        backlights: backlights,
+        suspend: suspend,
+        cpu_policies: cpu_policies,
+        gpu_irq_per_sec: gpu_irq_per_sec,
+    }
+}
